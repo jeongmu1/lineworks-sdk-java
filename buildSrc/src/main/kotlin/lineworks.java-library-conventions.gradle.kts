@@ -2,6 +2,7 @@
 plugins {
     `java-library`
     groovy // Spock 테스트(src/test/groovy) 컴파일용
+    id("com.diffplug.spotless")
 }
 
 group = "io.github.jeongmu1"
@@ -24,6 +25,12 @@ tasks.withType<GroovyCompile>().configureEach {
 }
 
 val libs = the<VersionCatalogsExtension>().named("libs")
+
+spotless {
+    java {
+        palantirJavaFormat(libs.findVersion("palantir-java-format").get().requiredVersion)
+    }
+}
 
 dependencies {
     testImplementation(platform(libs.findLibrary("spock-bom").get()))
