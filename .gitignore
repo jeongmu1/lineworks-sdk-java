@@ -1,0 +1,17 @@
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+.idea/
+*.iml
+out/
+.DS_Store
+
+# 실제 테넌트 자격 증명은 절대 커밋하지 않는다
+*.key
+*.pem
+.env
+local.properties
+
+# Claude Code 로컬 지침 (공개 저장소에 올리지 않음)
+CLAUDE.md
+docs/

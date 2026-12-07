@@ -1,0 +1,9 @@
+[versions]
+spock = "2.4-groovy-4.0"
+junit = "5.13.4"
+
+[libraries]
+spock-bom = { module = "org.spockframework:spock-bom", version.ref = "spock" }
+spock-core = { module = "org.spockframework:spock-core" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
+junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }
