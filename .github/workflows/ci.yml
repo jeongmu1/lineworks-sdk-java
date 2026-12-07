@@ -74,3 +74,5 @@ jobs:
         with:
           fail-on-severity: moderate
           retry-on-snapshot-warnings: true
+          # kotlin-gradle-plugin embedded in Gradle's kotlin-dsl (build-time only); remove once Gradle ships a patched Kotlin
+          allow-ghsas: GHSA-r937-wjx7-w2jp
