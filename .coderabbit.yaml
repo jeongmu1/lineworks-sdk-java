@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        Do not comment on formatting or import order; Spotless enforces it.
+    - path: "**/src/main/java/**/*.java"
+      instructions: |
+        - Secrets (private keys, client secrets, bot secrets, access/refresh tokens) must never
+          appear in toString(), log messages, or exception messages.
+        - Classes documented as thread-safe must stay thread-safe; flag races and unsafe publication.
+        - Public API changes must keep backward compatibility or be called out as breaking.
+          Public types and methods need English Javadoc.
+        - The core modules target Java 17 and must not depend on Spring.
+          lineworks-auth must have zero runtime dependencies.
+        - Logging uses System.Logger only (no SLF4J).
+    - path: "**/src/test/groovy/**/*.groovy"
+      instructions: |
+        Tests use Spock. Flag new behaviour in main code that has no matching spec.
+        Tests must not use real credentials or call external networks.
+
+chat:
+  auto_reply: true
