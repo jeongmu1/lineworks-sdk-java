@@ -66,10 +66,19 @@ jobs:
       - uses: gradle/actions/dependency-submission@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
   dependency-review:
-    if: github.event_name == 'pull_request'
+    # Run even when dependency-submission fails (e.g. fork PRs with a read-only token),
+    # so a failed submission can never silently skip the review.
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     needs: dependency-submission
     runs-on: ubuntu-latest
     steps:
+      - name: Require dependency snapshot
+        if: needs.dependency-submission.result != 'success'
+        env:
+          SUBMISSION_RESULT: ${{ needs.dependency-submission.result }}
+        run: |
+          echo "::error title=Dependency review not performed::dependency-submission finished with '${SUBMISSION_RESULT}', so the Gradle dependency snapshot is missing and vulnerable dependencies cannot be checked. This is expected for pull requests from forks (read-only token). A maintainer must review the dependency changes in this PR manually."
+          exit 1
       - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: moderate
