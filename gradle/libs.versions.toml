@@ -1,9 +1,16 @@
 [versions]
 spock = "2.4-groovy-4.0"
 junit = "5.13.4"
+spotless = "8.12.0"
+palantir-java-format = "2.103.0"
+sonarqube = "7.6.0.18749"
 
 [libraries]
 spock-bom = { module = "org.spockframework:spock-bom", version.ref = "spock" }
 spock-core = { module = "org.spockframework:spock-core" }
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
 junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }
+spotless-gradle-plugin = { module = "com.diffplug.spotless:spotless-plugin-gradle", version.ref = "spotless" }
+
+[plugins]
+sonarqube = { id = "org.sonarqube", version.ref = "sonarqube" }

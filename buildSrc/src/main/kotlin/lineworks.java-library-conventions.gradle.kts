@@ -2,6 +2,8 @@
 plugins {
     `java-library`
     groovy // Spock 테스트(src/test/groovy) 컴파일용
+    id("com.diffplug.spotless")
+    jacoco
 }
 
 group = "io.github.jeongmu1"
@@ -25,6 +27,12 @@ tasks.withType<GroovyCompile>().configureEach {
 
 val libs = the<VersionCatalogsExtension>().named("libs")
 
+spotless {
+    java {
+        palantirJavaFormat(libs.findVersion("palantir-java-format").get().requiredVersion)
+    }
+}
+
 dependencies {
     testImplementation(platform(libs.findLibrary("spock-bom").get()))
     testImplementation(libs.findLibrary("spock-core").get())
@@ -37,5 +45,13 @@ tasks.withType<Test>().configureEach {
     testLogging {
         events("failed", "skipped")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+    finalizedBy(tasks.jacocoTestReport)
+}
+
+tasks.jacocoTestReport {
+    reports {
+        xml.required = true
+        html.required = true
     }
 }
