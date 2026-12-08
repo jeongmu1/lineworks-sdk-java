@@ -1,2 +1,7 @@
-/.github/         @jeongmu1
-/.coderabbit.yaml @jeongmu1
+/.github/            @jeongmu1
+/.coderabbit.yaml    @jeongmu1
+/buildSrc/           @jeongmu1
+/gradle/             @jeongmu1
+/gradlew             @jeongmu1
+/gradlew.bat         @jeongmu1
+*.gradle.kts         @jeongmu1
