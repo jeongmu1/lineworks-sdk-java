@@ -1,15 +1,37 @@
-name: Feature request
-description: Suggest a new feature or API
+name: Feature / task
+description: A new feature or unit of work
 labels: [enhancement]
 body:
   - type: textarea
-    id: problem
+    id: goal
     attributes:
-      label: Problem
-      description: What are you trying to do?
+      label: Goal
+      description: What this makes possible, in one or two sentences.
     validations:
       required: true
   - type: textarea
-    id: proposal
+    id: spec
     attributes:
-      label: Proposal
+      label: Spec summary
+      description: Links to the official docs and only the key points.
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      value: |
+        - [ ] 
+    validations:
+      required: true
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+  - type: textarea
+    id: to-verify
+    attributes:
+      label: To verify
+      description: Open questions, or things to confirm with real API calls.
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
