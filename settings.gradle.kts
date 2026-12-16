@@ -8,7 +8,7 @@ dependencyResolutionManagement {
 }
 
 include("lineworks-auth")
-// 2주차 이후 순서대로 추가
+// Remaining modules are added in order from week 2
 // include("lineworks-client")
 // include("lineworks-webhook")
 // include("lineworks-spring-boot-starter")

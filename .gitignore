@@ -6,13 +6,13 @@ build/
 out/
 .DS_Store
 
-# 실제 테넌트 자격 증명은 절대 커밋하지 않는다
+# Never commit real tenant credentials
 *.key
 *.pem
 .env
 local.properties
 
-# Claude Code 로컬 지침 (공개 저장소에 올리지 않음)
+# Local Claude Code instructions (kept out of the public repo)
 CLAUDE.md
 docs/
 
