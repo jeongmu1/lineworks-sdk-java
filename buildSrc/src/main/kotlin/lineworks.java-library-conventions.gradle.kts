@@ -1,7 +1,7 @@
-// 모든 라이브러리 모듈(auth, client, webhook, starter)이 공유하는 빌드 규칙
+// Build conventions shared by all library modules (auth, client, webhook, starter)
 plugins {
     `java-library`
-    groovy // Spock 테스트(src/test/groovy) 컴파일용
+    groovy // Compiles Spock tests (src/test/groovy)
     id("com.diffplug.spotless")
     jacoco
 }
@@ -14,7 +14,7 @@ java {
     withJavadocJar()
 }
 
-// 빌드는 JDK 21 이상에서 해도 되지만, 산출물은 Java 17 사용자도 쓸 수 있게 맞춘다
+// Build may run on JDK 21+, but output targets Java 17 consumers
 tasks.withType<JavaCompile>().configureEach {
     options.release = 17
     options.encoding = "UTF-8"
