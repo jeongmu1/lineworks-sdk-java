@@ -1,0 +1,169 @@
+package io.github.jeongmu1.lineworks.auth;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+final class HttpTokenEndpoint implements TokenEndpoint {
+
+    static final URI DEFAULT_URI = URI.create("https://auth.worksmobile.com/oauth2/v2.0/token");
+
+    private final HttpClient httpClient;
+    private final URI uri;
+    private final String clientId;
+    private final String clientSecret;
+    private final Duration requestTimeout;
+    private final Clock clock;
+
+    HttpTokenEndpoint(
+            HttpClient httpClient,
+            URI uri,
+            String clientId,
+            String clientSecret,
+            Duration requestTimeout,
+            Clock clock) {
+        this.httpClient = Objects.requireNonNull(httpClient, "httpClient must not be null");
+        this.uri = Objects.requireNonNull(uri, "uri must not be null");
+        this.clientId = Checks.requireText(clientId, "clientId");
+        this.clientSecret = Checks.requireText(clientSecret, "clientSecret");
+        this.requestTimeout = requirePositive(requestTimeout, "requestTimeout");
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
+    }
+
+    @Override
+    public AccessToken issue(String assertion, Set<String> scopes) {
+        Checks.requireText(assertion, "assertion");
+        Objects.requireNonNull(scopes, "scopes must not be null");
+        Map<String, String> form = form("urn:ietf:params:oauth:grant-type:jwt-bearer");
+        form.put("assertion", assertion);
+        form.put("scope", String.join(" ", scopes));
+        return exchange(form, scopes);
+    }
+
+    @Override
+    public AccessToken refresh(String refreshToken) {
+        Checks.requireText(refreshToken, "refreshToken");
+        Map<String, String> form = form("refresh_token");
+        form.put("refresh_token", refreshToken);
+        return exchange(form, Set.of());
+    }
+
+    /** Starts a form with the fields every grant shares. */
+    private Map<String, String> form(String grantType) {
+        Map<String, String> form = new LinkedHashMap<>();
+        form.put("grant_type", grantType);
+        form.put("client_id", clientId);
+        form.put("client_secret", clientSecret);
+        return form;
+    }
+
+    private AccessToken exchange(Map<String, String> form, Set<String> fallbackScopes) {
+        HttpResponse<String> response = send(form);
+        if (response.statusCode() / 100 != 2) {
+            throw toException(response);
+        }
+        return toAccessToken(response, fallbackScopes);
+    }
+
+    private HttpResponse<String> send(Map<String, String> form) {
+        HttpRequest request = HttpRequest.newBuilder(uri)
+                .timeout(requestTimeout)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(encode(form)))
+                .build();
+        try {
+            return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        } catch (HttpTimeoutException e) {
+            throw new LineWorksAuthException("Token request timed out after " + requestTimeout, e);
+        } catch (IOException e) {
+            throw new LineWorksAuthException("Token request could not be sent", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new LineWorksAuthException("Token request was interrupted", e);
+        }
+    }
+
+    private AccessToken toAccessToken(HttpResponse<String> response, Set<String> fallbackScopes) {
+        Map<String, Object> json;
+        try {
+            json = JsonParser.parseObject(response.body());
+        } catch (IllegalArgumentException e) {
+            throw malformed(response, "body is not a JSON object");
+        }
+        if (!(json.get("access_token") instanceof String accessToken) || accessToken.isBlank()) {
+            throw malformed(response, "missing access_token");
+        }
+        long expiresIn = expiresIn(response, json.get("expires_in"));
+        String refreshToken = json.get("refresh_token") instanceof String value ? value : null;
+        Set<String> scopes = json.get("scope") instanceof String value ? splitScopes(value) : fallbackScopes;
+        return new AccessToken(
+                accessToken, refreshToken, scopes, clock.instant().plusSeconds(expiresIn));
+    }
+
+    private static long expiresIn(HttpResponse<String> response, Object value) {
+        if (value == null) {
+            throw malformed(response, "missing expires_in");
+        }
+        try {
+            long seconds = Long.parseLong(value.toString());
+            if (seconds > 0) {
+                return seconds;
+            }
+        } catch (NumberFormatException e) {
+            // reported below
+        }
+        throw malformed(response, "invalid expires_in");
+    }
+
+    private static Set<String> splitScopes(String scope) {
+        return Arrays.stream(scope.trim().split("\\s+"))
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.toUnmodifiableSet());
+    }
+
+    /** Maps a non-2xx response. A body that is not a JSON object leaves error and description empty. */
+    private static LineWorksAuthException toException(HttpResponse<String> response) {
+        Map<String, Object> json;
+        try {
+            json = JsonParser.parseObject(response.body());
+        } catch (IllegalArgumentException e) {
+            json = Map.of();
+        }
+        String error = json.get("error") instanceof String value ? value : null;
+        String description = json.get("error_description") instanceof String value ? value : null;
+        return new LineWorksAuthException(response.statusCode(), error, description);
+    }
+
+    /** A 2xx response that cannot be turned into a token. The body is never included because it may hold tokens. */
+    private static LineWorksAuthException malformed(HttpResponse<String> response, String reason) {
+        return new LineWorksAuthException(response.statusCode(), null, "malformed token response: " + reason);
+    }
+
+    private static String encode(Map<String, String> form) {
+        return form.entrySet().stream()
+                .map(e -> URLEncoder.encode(e.getKey(), StandardCharsets.UTF_8) + "="
+                        + URLEncoder.encode(e.getValue(), StandardCharsets.UTF_8))
+                .collect(Collectors.joining("&"));
+    }
+
+    private static Duration requirePositive(Duration value, String name) {
+        Objects.requireNonNull(value, name + " must not be null");
+        if (value.isZero() || value.isNegative()) {
+            throw new IllegalArgumentException(name + " must be positive");
+        }
+        return value;
+    }
+}
