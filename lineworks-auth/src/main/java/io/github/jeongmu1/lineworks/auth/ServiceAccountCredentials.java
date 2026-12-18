@@ -1,7 +1,5 @@
 package io.github.jeongmu1.lineworks.auth;
 
-import java.util.Objects;
-
 /**
  * Credentials of a LINE WORKS Developer Console app used for service account (JWT) authentication.
  *
@@ -26,21 +24,14 @@ public record ServiceAccountCredentials(
      * @throws IllegalArgumentException if any component is blank
      */
     public ServiceAccountCredentials {
-        requireText(clientId, "clientId");
-        requireText(clientSecret, "clientSecret");
-        requireText(serviceAccountId, "serviceAccountId");
-        requireText(privateKey, "privateKey");
+        Checks.requireText(clientId, "clientId");
+        Checks.requireText(clientSecret, "clientSecret");
+        Checks.requireText(serviceAccountId, "serviceAccountId");
+        Checks.requireText(privateKey, "privateKey");
     }
 
     @Override
     public String toString() {
         return "ServiceAccountCredentials[clientId=" + clientId + ", serviceAccountId=" + serviceAccountId + "]";
-    }
-
-    private static void requireText(String value, String name) {
-        Objects.requireNonNull(value, name + " must not be null");
-        if (value.isBlank()) {
-            throw new IllegalArgumentException(name + " must not be blank");
-        }
     }
 }
