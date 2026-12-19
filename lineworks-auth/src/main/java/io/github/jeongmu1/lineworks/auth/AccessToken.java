@@ -8,21 +8,19 @@ import java.util.Set;
 /**
  * An access token issued by the LINE WORKS token endpoint.
  *
- * <p>{@link #toString()} never includes {@code accessToken} or {@code refreshToken}.
+ * <p>Refresh tokens are managed internally and are not exposed. {@link #toString()} never includes
+ * {@code accessToken}.
  *
  * @param accessToken the access token sent as a Bearer credential
- * @param refreshToken the refresh token, or {@code null} when the response did not include one
  * @param scopes the granted scopes
  * @param expiresAt the instant the access token expires
  */
-public record AccessToken(String accessToken, String refreshToken, Set<String> scopes, Instant expiresAt) {
+public record AccessToken(String accessToken, Set<String> scopes, Instant expiresAt) {
 
     /**
-     * Validates the components, stores an immutable copy of {@code scopes} and turns a blank
-     * {@code refreshToken} into {@code null}.
+     * Validates the components and stores an immutable copy of {@code scopes}.
      *
      * @param accessToken the access token
-     * @param refreshToken the refresh token, or {@code null}
      * @param scopes the granted scopes
      * @param expiresAt the expiry instant
      * @throws NullPointerException if {@code accessToken}, {@code scopes}, {@code expiresAt} or any scope is
@@ -33,9 +31,6 @@ public record AccessToken(String accessToken, String refreshToken, Set<String> s
         Checks.requireText(accessToken, "accessToken");
         Objects.requireNonNull(scopes, "scopes must not be null");
         Objects.requireNonNull(expiresAt, "expiresAt must not be null");
-        if (refreshToken != null && refreshToken.isBlank()) {
-            refreshToken = null;
-        }
         scopes = Set.copyOf(scopes);
     }
 
@@ -50,16 +45,6 @@ public record AccessToken(String accessToken, String refreshToken, Set<String> s
      */
     public boolean isExpired(Clock clock) {
         return !clock.instant().isBefore(expiresAt);
-    }
-
-    /**
-     * Returns a copy of this token with a different refresh token.
-     *
-     * @param refreshToken the refresh token, or {@code null}
-     * @return a new token that differs only in its refresh token
-     */
-    public AccessToken withRefreshToken(String refreshToken) {
-        return new AccessToken(accessToken, refreshToken, scopes, expiresAt);
     }
 
     /**

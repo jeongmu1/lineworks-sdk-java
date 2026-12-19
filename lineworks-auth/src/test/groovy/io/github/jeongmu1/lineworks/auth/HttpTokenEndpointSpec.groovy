@@ -150,13 +150,13 @@ class HttpTokenEndpointSpec extends Specification {
         respond(200, OK_BODY)
 
         when:
-        def token = endpoint().issue("jwt", ["bot"] as Set)
+        def issued = endpoint().issue("jwt", ["bot"] as Set)
 
         then:
-        token.accessToken() == "jp1-access"
-        token.refreshToken() == "jp1-refresh"
-        token.scopes() == ["bot"] as Set
-        token.expiresAt() == NOW.plusSeconds(3600)
+        issued.token().accessToken() == "jp1-access"
+        issued.refreshToken() == "jp1-refresh"
+        issued.token().scopes() == ["bot"] as Set
+        issued.token().expiresAt() == NOW.plusSeconds(3600)
     }
 
     def "accepts expires_in as #description"(String expiresIn, String description) {
@@ -164,7 +164,7 @@ class HttpTokenEndpointSpec extends Specification {
         respond(200, '{"access_token":"at","expires_in":' + expiresIn + '}')
 
         expect:
-        endpoint().refresh("rt").expiresAt() == NOW.plusSeconds(3600)
+        endpoint().refresh("rt").token().expiresAt() == NOW.plusSeconds(3600)
 
         where:
         expiresIn | description
@@ -185,7 +185,7 @@ class HttpTokenEndpointSpec extends Specification {
         respond(200, '{"access_token":"at","scope":"bot  bot.read","expires_in":"3600"}')
 
         expect:
-        endpoint().refresh("rt").scopes() == ["bot", "bot.read"] as Set
+        endpoint().refresh("rt").token().scopes() == ["bot", "bot.read"] as Set
     }
 
     def "falls back to #description when the response omits scope"(String call, Set expected, String description) {
@@ -194,10 +194,10 @@ class HttpTokenEndpointSpec extends Specification {
         def endpoint = endpoint()
 
         when:
-        def token = call == "issue" ? endpoint.issue("jwt", ["bot", "user.read"] as Set) : endpoint.refresh("rt")
+        def issued = call == "issue" ? endpoint.issue("jwt", ["bot", "user.read"] as Set) : endpoint.refresh("rt")
 
         then:
-        token.scopes() == expected
+        issued.token().scopes() == expected
 
         where:
         call      | expected                    | description

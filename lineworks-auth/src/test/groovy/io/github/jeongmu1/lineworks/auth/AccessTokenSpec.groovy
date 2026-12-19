@@ -10,17 +10,16 @@ class AccessTokenSpec extends Specification {
 
     static final Instant EXPIRES_AT = Instant.parse("2026-12-18T01:00:00Z")
     static final String ACCESS_TOKEN = "access-token-value"
-    static final String REFRESH_TOKEN = "refresh-token-value"
 
     // Constructor validation
 
     def "rejects null #field"(String field) {
         given:
-        def args = [accessToken: ACCESS_TOKEN, refreshToken: REFRESH_TOKEN, scopes: ["bot"] as Set, expiresAt: EXPIRES_AT]
+        def args = [accessToken: ACCESS_TOKEN, scopes: ["bot"] as Set, expiresAt: EXPIRES_AT]
         args[field] = null
 
         when:
-        new AccessToken(args.accessToken, args.refreshToken, args.scopes, args.expiresAt)
+        new AccessToken(args.accessToken, args.scopes, args.expiresAt)
 
         then:
         def e = thrown(NullPointerException)
@@ -32,27 +31,11 @@ class AccessTokenSpec extends Specification {
 
     def "rejects blank accessToken (#description)"(String value, String description) {
         when:
-        new AccessToken(value, REFRESH_TOKEN, Set.of(), EXPIRES_AT)
+        new AccessToken(value, Set.of(), EXPIRES_AT)
 
         then:
         def e = thrown(IllegalArgumentException)
         e.message == "accessToken must not be blank"
-
-        where:
-        value | description
-        ""    | "empty"
-        "  "  | "spaces"
-        "\n"  | "newline"
-    }
-
-    def "accepts a null refreshToken"() {
-        expect:
-        new AccessToken(ACCESS_TOKEN, null, Set.of(), EXPIRES_AT).refreshToken() == null
-    }
-
-    def "turns blank refreshToken (#description) into null"(String value, String description) {
-        expect:
-        new AccessToken(ACCESS_TOKEN, value, Set.of(), EXPIRES_AT).refreshToken() == null
 
         where:
         value | description
@@ -68,7 +51,7 @@ class AccessTokenSpec extends Specification {
         def scopes = ["bot"] as Set
 
         when:
-        def token = new AccessToken(ACCESS_TOKEN, REFRESH_TOKEN, scopes, EXPIRES_AT)
+        def token = new AccessToken(ACCESS_TOKEN, scopes, EXPIRES_AT)
         scopes.add("user.read")
 
         then:
@@ -113,26 +96,6 @@ class AccessTokenSpec extends Specification {
         Duration.ofMinutes(4) || true
     }
 
-    // withRefreshToken
-
-    def "withRefreshToken replaces only the refresh token and leaves the original unchanged"() {
-        given:
-        def token = token()
-        def newToken = token.withRefreshToken("new-refresh-token")
-
-        expect:
-        token.accessToken() == newToken.accessToken()
-        token.scopes() == newToken.scopes()
-        token.expiresAt() == newToken.expiresAt()
-        newToken.refreshToken() == "new-refresh-token"
-        token.refreshToken() == REFRESH_TOKEN
-    }
-
-    def "withRefreshToken accepts null"() {
-        expect:
-        token().withRefreshToken(null).refreshToken() == null
-    }
-
     // authorizationHeader
 
     def "authorizationHeader is the Bearer scheme"() {
@@ -142,19 +105,18 @@ class AccessTokenSpec extends Specification {
 
     // toString
 
-    def "toString does not expose tokens"() {
+    def "toString does not expose the access token"() {
         when:
         def text = token().toString()
 
         then:
         !text.contains(ACCESS_TOKEN)
-        !text.contains(REFRESH_TOKEN)
         text.contains("bot")
         text.contains(EXPIRES_AT.toString())
     }
 
-    static AccessToken token(String refreshToken = REFRESH_TOKEN) {
-        new AccessToken(ACCESS_TOKEN, refreshToken, ["bot"] as Set, EXPIRES_AT)
+    static AccessToken token() {
+        new AccessToken(ACCESS_TOKEN, ["bot"] as Set, EXPIRES_AT)
     }
 
     static Clock clockAt(Instant instant) {

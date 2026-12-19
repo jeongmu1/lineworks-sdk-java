@@ -44,7 +44,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     }
 
     @Override
-    public AccessToken issue(String assertion, Set<String> scopes) {
+    public IssuedToken issue(String assertion, Set<String> scopes) {
         Checks.requireText(assertion, "assertion");
         Objects.requireNonNull(scopes, "scopes must not be null");
         Map<String, String> form = form("urn:ietf:params:oauth:grant-type:jwt-bearer");
@@ -54,7 +54,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     }
 
     @Override
-    public AccessToken refresh(String refreshToken) {
+    public IssuedToken refresh(String refreshToken) {
         Checks.requireText(refreshToken, "refreshToken");
         Map<String, String> form = form("refresh_token");
         form.put("refresh_token", refreshToken);
@@ -70,12 +70,12 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         return form;
     }
 
-    private AccessToken exchange(Map<String, String> form, Set<String> fallbackScopes) {
+    private IssuedToken exchange(Map<String, String> form, Set<String> fallbackScopes) {
         HttpResponse<String> response = send(form);
         if (response.statusCode() / 100 != 2) {
             throw toException(response);
         }
-        return toAccessToken(response, fallbackScopes);
+        return toIssuedToken(response, fallbackScopes);
     }
 
     private HttpResponse<String> send(Map<String, String> form) {
@@ -96,7 +96,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         }
     }
 
-    private AccessToken toAccessToken(HttpResponse<String> response, Set<String> fallbackScopes) {
+    private IssuedToken toIssuedToken(HttpResponse<String> response, Set<String> fallbackScopes) {
         Map<String, Object> json;
         try {
             json = JsonParser.parseObject(response.body());
@@ -109,8 +109,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         long expiresIn = expiresIn(response, json.get("expires_in"));
         String refreshToken = json.get("refresh_token") instanceof String value ? value : null;
         Set<String> scopes = json.get("scope") instanceof String value ? splitScopes(value) : fallbackScopes;
-        return new AccessToken(
-                accessToken, refreshToken, scopes, clock.instant().plusSeconds(expiresIn));
+        AccessToken token = new AccessToken(accessToken, scopes, clock.instant().plusSeconds(expiresIn));
+        return new IssuedToken(token, refreshToken);
     }
 
     private static long expiresIn(HttpResponse<String> response, Object value) {

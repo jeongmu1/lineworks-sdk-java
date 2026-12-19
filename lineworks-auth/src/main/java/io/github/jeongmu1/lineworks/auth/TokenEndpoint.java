@@ -12,7 +12,7 @@ interface TokenEndpoint {
      * @param scopes the scopes to request
      * @return the issued token
      */
-    AccessToken issue(String assertion, Set<String> scopes);
+    IssuedToken issue(String assertion, Set<String> scopes);
 
     /**
      * Refreshes a token.
@@ -20,5 +20,5 @@ interface TokenEndpoint {
      * @param refreshToken the refresh token to exchange
      * @return the new token, whose refresh token is {@code null} when the server did not send a new one
      */
-    AccessToken refresh(String refreshToken);
+    IssuedToken refresh(String refreshToken);
 }
