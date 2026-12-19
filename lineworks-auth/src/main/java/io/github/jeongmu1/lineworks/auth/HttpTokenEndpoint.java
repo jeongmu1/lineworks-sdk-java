@@ -39,7 +39,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         this.uri = Objects.requireNonNull(uri, "uri must not be null");
         this.clientId = Checks.requireText(clientId, "clientId");
         this.clientSecret = Checks.requireText(clientSecret, "clientSecret");
-        this.requestTimeout = requirePositive(requestTimeout, "requestTimeout");
+        this.requestTimeout = Checks.requirePositive(requestTimeout, "requestTimeout");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
@@ -157,13 +157,5 @@ final class HttpTokenEndpoint implements TokenEndpoint {
                 .map(e -> URLEncoder.encode(e.getKey(), StandardCharsets.UTF_8) + "="
                         + URLEncoder.encode(e.getValue(), StandardCharsets.UTF_8))
                 .collect(Collectors.joining("&"));
-    }
-
-    private static Duration requirePositive(Duration value, String name) {
-        Objects.requireNonNull(value, name + " must not be null");
-        if (value.isZero() || value.isNegative()) {
-            throw new IllegalArgumentException(name + " must be positive");
-        }
-        return value;
     }
 }
