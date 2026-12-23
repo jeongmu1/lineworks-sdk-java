@@ -1,5 +1,6 @@
 package io.github.jeongmu1.lineworks.auth;
 
+import java.net.http.HttpClient;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
@@ -10,6 +11,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     static final Duration DEFAULT_MARGIN = Duration.ofMinutes(5);
     static final Duration DEFAULT_SAFETY_MARGIN = Duration.ofSeconds(30);
+    static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(10);
+    static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(5);
 
     private static final System.Logger LOGGER = System.getLogger(LineWorksTokenManager.class.getName());
 
@@ -59,13 +62,12 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     /**
      * Returns a builder for a token manager.
      *
-     * @param jwtSigner the signer that creates JWT assertions
-     * @param endpoint the token endpoint
+     * @param credentials the app credentials
      * @param scopes the scopes to request
      * @return a new builder
      */
-    public static Builder builder(final JwtSigner jwtSigner, final TokenEndpoint endpoint, final Set<String> scopes) {
-        return new Builder(jwtSigner, endpoint, scopes);
+    public static Builder builder(final ServiceAccountCredentials credentials, final Set<String> scopes) {
+        return new Builder(credentials, scopes);
     }
 
     @Override
@@ -125,16 +127,15 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     /** Builder for {@link LineWorksTokenManager}. */
     public static final class Builder {
 
-        private final JwtSigner jwtSigner;
-        private final TokenEndpoint endpoint;
+        private final ServiceAccountCredentials credentials;
         private final Set<String> scopes;
+        private TokenEndpoint endpoint;
         private Duration margin = DEFAULT_MARGIN;
         private Duration safetyMargin = DEFAULT_SAFETY_MARGIN;
         private Clock clock = Clock.systemUTC();
 
-        private Builder(final JwtSigner jwtSigner, final TokenEndpoint endpoint, final Set<String> scopes) {
-            this.jwtSigner = jwtSigner;
-            this.endpoint = endpoint;
+        private Builder(final ServiceAccountCredentials credentials, final Set<String> scopes) {
+            this.credentials = credentials;
             this.scopes = scopes;
         }
 
@@ -166,16 +167,36 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             return this;
         }
 
+        /** Replaces the default HTTP endpoint. */
+        Builder endpoint(final TokenEndpoint endpoint) {
+            this.endpoint = endpoint;
+            return this;
+        }
+
         /**
          * Builds the token manager.
          *
          * @return a new token manager
          * @throws NullPointerException if a required value is {@code null}
-         * @throws IllegalArgumentException if {@code scopes} is empty, a margin is not positive, or {@code margin}
-         *     is not greater than {@code safetyMargin}
+         * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} is empty, a
+         *     margin is not positive, or {@code margin} is not greater than {@code safetyMargin}
          */
         public LineWorksTokenManager build() {
-            return new LineWorksTokenManager(jwtSigner, endpoint, scopes, margin, safetyMargin, clock);
+            JwtSigner jwtSigner = new JwtSigner(credentials, clock);
+            TokenEndpoint resolved = endpoint != null ? endpoint : defaultEndpoint();
+            return new LineWorksTokenManager(jwtSigner, resolved, scopes, margin, safetyMargin, clock);
+        }
+
+        private TokenEndpoint defaultEndpoint() {
+            return new HttpTokenEndpoint(
+                    HttpClient.newBuilder()
+                            .connectTimeout(DEFAULT_CONNECT_TIMEOUT)
+                            .build(),
+                    HttpTokenEndpoint.DEFAULT_URI,
+                    credentials.clientId(),
+                    credentials.clientSecret(),
+                    DEFAULT_REQUEST_TIMEOUT,
+                    clock);
         }
     }
 }
