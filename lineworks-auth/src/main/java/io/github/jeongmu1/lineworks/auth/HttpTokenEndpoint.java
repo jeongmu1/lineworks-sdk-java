@@ -302,6 +302,11 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             // A positive expires_in can still be too large for an Instant.
             throw malformed(response, "invalid expires_in");
         }
+        // A short expires_in and a slow response can leave a token that expired before it arrived. Failing here lets
+        // the caller fall back to a new JWT or the cached token instead of handing out an expired one.
+        if (!expiresAt.isAfter(clock.instant())) {
+            throw malformed(response, "token expired before the response was read");
+        }
         AccessToken token = new AccessToken(accessToken, scopes, expiresAt);
         return new IssuedToken(token, refreshToken);
     }

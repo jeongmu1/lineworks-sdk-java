@@ -328,6 +328,34 @@ class HttpTokenEndpointSpec extends Specification {
         '3600'    | "number"
     }
 
+    def "#call rejects a token that expired #description"(String call, long elapsed, String description) {
+        given: "expires_in of 1 second, and a clock that moves forward while the server handles the request"
+        def now = new AtomicReference<Instant>(NOW)
+        def clock = new Clock() {
+            @Override ZoneId getZone() { ZoneOffset.UTC }
+            @Override Clock withZone(ZoneId zone) { this }
+            @Override Instant instant() { now.get() }
+        }
+        respond(200, '{"access_token":"at","scope":"bot","expires_in":"1"}', Duration.ZERO) {
+            now.set(NOW.plusSeconds(elapsed))
+        }
+
+        when:
+        exchange(create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock), call, SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 200
+        e.message == "Malformed token response (HTTP 200): token expired before the response was read"
+
+        where:
+        call      | elapsed | description
+        "issue"   | 1       | "exactly when the response arrived"
+        "issue"   | 2       | "before the response arrived"
+        "refresh" | 1       | "exactly when the response arrived"
+        "refresh" | 2       | "before the response arrived"
+    }
+
     def "#call counts the expiry from when the request is sent, not from when the response arrives"(String call) {
         given: "a clock that moves 5 seconds forward while the server handles the request"
         def now = new AtomicReference<Instant>(NOW)
