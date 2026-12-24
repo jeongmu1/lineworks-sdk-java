@@ -630,6 +630,26 @@ class HttpTokenEndpointSpec extends Specification {
         e.message == "Token request failed with HTTP 403"
     }
 
+    def "stops reading a chunked body once it passes the limit and keeps the status #status"(
+            int status, String message) {
+        given: "a body without Content-Length, so only the limit while reading can stop it"
+        respondChunked(status, "x" * (HttpTokenEndpoint.MAX_RESPONSE_BYTES + 1))
+
+        when:
+        endpoint().refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == status
+        e.error == null
+        e.message == message
+
+        where:
+        status | message
+        200    | "Malformed token response (HTTP 200): body exceeds 65536 bytes"
+        403    | "Token request failed with HTTP 403"
+    }
+
     def "rejects a declared Content-Length larger than the limit without reading the body"() {
         given: "a server that declares a large body, sends one byte, then stalls"
         respondDeclaringAndStall(200, HttpTokenEndpoint.MAX_RESPONSE_BYTES + 1)
@@ -781,6 +801,29 @@ class HttpTokenEndpointSpec extends Specification {
             exchange.responseHeaders.add("Content-Type", "application/json")
             exchange.sendResponseHeaders(status, bytes.length)
             exchange.responseBody.withCloseable { it.write(bytes) }
+        }
+        server.start()
+    }
+
+    /** Starts a server that sends {@code body} chunked, without Content-Length, in 8 KiB writes. */
+    void respondChunked(int status, String body) {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/token") { HttpExchange exchange ->
+            exchange.requestBody.readAllBytes()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            // A length of 0 makes HttpServer send the body chunked.
+            exchange.sendResponseHeaders(status, 0)
+            def bytes = body.getBytes(StandardCharsets.UTF_8)
+            try {
+                exchange.responseBody.withCloseable { out ->
+                    for (int i = 0; i < bytes.length; i += 8192) {
+                        out.write(bytes, i, Math.min(8192, bytes.length - i))
+                        out.flush()
+                    }
+                }
+            } catch (IOException ignored) {
+                // The client may close the connection once it passes the limit.
+            }
         }
         server.start()
     }
