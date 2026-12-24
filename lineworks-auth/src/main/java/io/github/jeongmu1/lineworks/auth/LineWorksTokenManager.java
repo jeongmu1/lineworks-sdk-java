@@ -281,7 +281,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         }
 
         /**
-         * Sets the HTTP client used for token requests. By default the manager creates its own.
+         * Sets the HTTP client used for token requests. By default, the manager creates its own.
          *
          * <p>Use it for a proxy, custom TLS settings or a client shared with the rest of the application. The client's
          * own connect timeout applies, so {@link #connectTimeout(Duration)} cannot be combined with this method.
