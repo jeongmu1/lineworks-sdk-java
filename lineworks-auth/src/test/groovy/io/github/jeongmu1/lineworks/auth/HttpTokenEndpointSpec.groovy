@@ -798,8 +798,8 @@ class HttpTokenEndpointSpec extends Specification {
 
     def "stops reading a chunked body once it passes the limit and keeps the status #status"(
             int status, String message) {
-        given: "a body without Content-Length that passes the limit, then stalls without ending"
-        respondChunkedAndStall(status, HttpTokenEndpoint.MAX_RESPONSE_BYTES + 1)
+        given: "a chunked body without Content-Length that the server keeps writing until the client hangs up"
+        def aborted = respondChunkedUntilAborted(status)
 
         when:
         long started = System.nanoTime()
@@ -811,6 +811,9 @@ class HttpTokenEndpointSpec extends Specification {
         e.error == null
         e.message == message
         Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(2)
+
+        and: "the client closed the connection, so the server could not go on writing"
+        aborted.await(5, TimeUnit.SECONDS)
 
         where:
         status | message
@@ -974,10 +977,12 @@ class HttpTokenEndpointSpec extends Specification {
     }
 
     /**
-     * Starts a server that sends {@code length} bytes chunked, without Content-Length, in 8 KiB writes, then stalls
-     * without ending the body until the spec ends.
+     * Starts a server that writes a chunked body, without Content-Length, in 8 KiB writes for up to 5 seconds or until
+     * the spec ends. The returned latch is released when a write fails, which happens only once the client closes
+     * the connection: a client that kept reading and discarding the body would let the writes go on.
      */
-    void respondChunkedAndStall(int status, int length) {
+    CountDownLatch respondChunkedUntilAborted(int status) {
+        def aborted = new CountDownLatch(1)
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/token") { HttpExchange exchange ->
             exchange.requestBody.readAllBytes()
@@ -985,18 +990,19 @@ class HttpTokenEndpointSpec extends Specification {
             // A length of 0 makes HttpServer send the body chunked.
             exchange.sendResponseHeaders(status, 0)
             def chunk = ("x" * 8192).getBytes(StandardCharsets.UTF_8)
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
             try {
-                for (int sent = 0; sent < length; sent += chunk.length) {
-                    exchange.responseBody.write(chunk, 0, Math.min(chunk.length, length - sent))
+                while (System.nanoTime() < deadline && stalled.count > 0) {
+                    exchange.responseBody.write(chunk)
                     exchange.responseBody.flush()
                 }
-                stalled.await(5, TimeUnit.SECONDS)
                 exchange.close()
             } catch (IOException ignored) {
-                // The client may close the connection once it passes the limit.
+                aborted.countDown()
             }
         }
         server.start()
+        aborted
     }
 
     /** Starts a server that sends the headers and the first byte of a body, then stalls until the spec ends. */

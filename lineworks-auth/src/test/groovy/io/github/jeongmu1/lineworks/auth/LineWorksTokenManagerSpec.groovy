@@ -94,14 +94,38 @@ class LineWorksTokenManagerSpec extends Specification {
         e.message == "httpClient must not follow redirects: a redirect would resend the client secret and tokens"
     }
 
-    def "accepts httpClient with the other HTTP settings"() {
+    def "passes httpClient and requestTimeout to the endpoint"() {
+        given:
+        def httpClient = HttpClient.newHttpClient()
+
         when:
-        create([httpClient    : HttpClient.newHttpClient(),
-                tokenUri      : URI.create("https://example.com/token"),
-                requestTimeout: Duration.ofSeconds(3)])
+        def manager = create([httpClient    : httpClient,
+                              tokenUri      : URI.create("https://example.com/token"),
+                              requestTimeout: Duration.ofSeconds(3)])
 
         then:
-        noExceptionThrown()
+        def endpoint = manager.@endpoint as HttpTokenEndpoint
+        endpoint.@httpClient.is(httpClient)
+        endpoint.@requestTimeout == Duration.ofSeconds(3)
+    }
+
+    def "passes connectTimeout and requestTimeout to the endpoint it creates"() {
+        when:
+        def manager = create([connectTimeout: Duration.ofSeconds(2), requestTimeout: Duration.ofSeconds(3)])
+
+        then:
+        def endpoint = manager.@endpoint as HttpTokenEndpoint
+        endpoint.@httpClient.connectTimeout() == Optional.of(Duration.ofSeconds(2))
+        endpoint.@requestTimeout == Duration.ofSeconds(3)
+    }
+
+    def "uses the default timeouts when none is set"() {
+        when:
+        def endpoint = create().@endpoint as HttpTokenEndpoint
+
+        then:
+        endpoint.@httpClient.connectTimeout() == Optional.of(HttpTokenEndpoint.DEFAULT_CONNECT_TIMEOUT)
+        endpoint.@requestTimeout == HttpTokenEndpoint.DEFAULT_REQUEST_TIMEOUT
     }
 
     def "sends token requests through the given httpClient"() {
