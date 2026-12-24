@@ -468,6 +468,27 @@ class LineWorksTokenManagerSpec extends Specification {
         token.accessToken() == "at-2"
     }
 
+    def "refreshes with the scopes the token was granted, not the configured ones"() {
+        given: "a manager configured for two scopes"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, scopes: ["bot", "user.read"] as Set])
+
+        when: "the first call is granted only one of them"
+        manager.getToken()
+
+        then: "the JWT issue requests the configured scopes"
+        1 * endpoint.issue(_, ["bot", "user.read"] as Set) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the token comes within the margin"
+        clock.instant = NOW + Duration.ofMinutes(55)
+        manager.getToken()
+
+        then: "the refresh falls back to the granted scope, as the refresh token cannot widen it"
+        1 * endpoint.refresh("rt-1", ["bot"] as Set) >> issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+        0 * endpoint._
+    }
+
     def "refreshes with the kept refresh token after the current token is invalidated"() {
         given:
         def clock = new MutableClock(NOW)

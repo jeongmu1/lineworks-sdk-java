@@ -215,7 +215,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         }
 
         try {
-            IssuedToken refreshed = endpoint.refresh(previous.refreshToken(), scopes);
+            // The refresh request sends no scope, so the server keeps the earlier grant, which may be narrower.
+            IssuedToken refreshed =
+                    endpoint.refresh(previous.refreshToken(), previous.token().scopes());
             if (refreshed.refreshToken() != null) return refreshed;
             // Without rotation the server omits refresh_token; keep using the previous one.
             return new IssuedToken(refreshed.token(), previous.refreshToken());

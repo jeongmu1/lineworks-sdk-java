@@ -18,8 +18,8 @@ interface TokenEndpoint {
      * Refreshes a token.
      *
      * @param refreshToken the refresh token to exchange
-     * @param scopes the scopes originally requested; not sent, but used as the token's scopes when the response
-     *     omits {@code scope}
+     * @param scopes the scopes the refresh token was granted; not sent, but used as the token's scopes when the
+     *     response omits {@code scope}
      * @return the new token, whose refresh token is {@code null} when the server did not send a new one
      */
     IssuedToken refresh(String refreshToken, Set<String> scopes);
