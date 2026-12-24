@@ -16,7 +16,7 @@ import java.util.Objects;
  *
  * <p>The private key is parsed once when the signer is created. Instances are thread-safe.
  */
-public final class JwtSigner {
+final class JwtSigner {
 
     /** Lifetime of each assertion. The server accepts at most 60 minutes; the assertion is used immediately. */
     static final Duration LIFETIME = Duration.ofMinutes(10);
@@ -31,23 +31,13 @@ public final class JwtSigner {
     private final Clock clock;
 
     /**
-     * Creates a signer that uses the system clock.
-     *
-     * @param credentials the app credentials
-     * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM
-     */
-    public JwtSigner(ServiceAccountCredentials credentials) {
-        this(credentials, Clock.systemUTC());
-    }
-
-    /**
      * Creates a signer.
      *
      * @param credentials the app credentials
      * @param clock the clock used for the {@code iat} and {@code exp} claims
      * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM
      */
-    public JwtSigner(ServiceAccountCredentials credentials, Clock clock) {
+    JwtSigner(ServiceAccountCredentials credentials, Clock clock) {
         Objects.requireNonNull(credentials, "credentials must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.clientId = credentials.clientId();
@@ -60,7 +50,7 @@ public final class JwtSigner {
      *
      * @return the compact JWT ({@code header.claims.signature})
      */
-    public String sign() {
+    String sign() {
         long iat = clock.instant().getEpochSecond();
         long exp = iat + LIFETIME.toSeconds();
         String claims = base64Url("{\"iss\":\"" + escape(clientId) + "\",\"sub\":\"" + escape(serviceAccountId)
