@@ -25,6 +25,14 @@ tasks.withType<GroovyCompile>().configureEach {
     options.encoding = "UTF-8"
 }
 
+// Apache-2.0 section 4(a): every redistributed jar (classes, sources, javadoc) carries a copy of the license
+val licenseFile = rootProject.layout.projectDirectory.file("LICENSE")
+tasks.withType<Jar>().configureEach {
+    from(licenseFile) {
+        into("META-INF")
+    }
+}
+
 val libs = the<VersionCatalogsExtension>().named("libs")
 
 spotless {
