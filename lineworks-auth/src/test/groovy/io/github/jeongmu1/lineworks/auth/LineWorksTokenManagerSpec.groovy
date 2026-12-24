@@ -1,0 +1,1238 @@
+package io.github.jeongmu1.lineworks.auth
+
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import spock.lang.Specification
+import spock.util.time.MutableClock
+
+import java.net.InetSocketAddress
+import java.net.ProxySelector
+import java.net.http.HttpClient
+import java.nio.charset.StandardCharsets
+import java.time.Clock
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneOffset
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.logging.Handler
+import java.util.logging.Level
+import java.util.logging.LogRecord
+import java.util.logging.Logger
+
+class LineWorksTokenManagerSpec extends Specification {
+
+    static final Instant NOW = Instant.parse("2026-12-18T00:00:00Z")
+    static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC)
+
+    static final Map DEFAULTS = [credentials: TestKeys.credentials(),
+                                 scopes     : ["bot"] as Set]
+
+    static final Logger JUL_LOGGER = Logger.getLogger(LineWorksTokenManager.name)
+
+    List<LogRecord> warnings = []
+    Handler warningHandler = new Handler() {
+        @Override
+        void publish(LogRecord record) {
+            if (record.level == Level.WARNING) warnings << record
+        }
+
+        @Override
+        void flush() {}
+
+        @Override
+        void close() {}
+    }
+
+    def setup() {
+        JUL_LOGGER.addHandler(warningHandler)
+    }
+
+    def cleanup() {
+        JUL_LOGGER.removeHandler(warningHandler)
+    }
+
+    def "builds with only the required values"() {
+        when:
+        create()
+
+        then:
+        noExceptionThrown()
+    }
+
+    def "rejects null #field"(String field) {
+        when:
+        create([(field): null])
+
+        then:
+        def e = thrown(NullPointerException)
+        e.message == "$field must not be null"
+
+        where:
+        field << ["credentials", "scopes", "margin", "safetyMargin", "retryInterval", "tokenUri", "connectTimeout", "requestTimeout", "clock",
+                  "httpClient"]
+    }
+
+    def "rejects connectTimeout combined with httpClient"() {
+        when:
+        create([httpClient: HttpClient.newHttpClient(), connectTimeout: Duration.ofSeconds(3)])
+
+        then:
+        def e = thrown(IllegalStateException)
+        e.message == "connectTimeout cannot be combined with httpClient; set the connect timeout on the HttpClient"
+    }
+
+    def "rejects an httpClient that follows redirects"() {
+        when:
+        create([httpClient: HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).build()])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "httpClient must not follow redirects: a redirect would resend the client secret and tokens"
+    }
+
+    def "accepts httpClient with the other HTTP settings"() {
+        when:
+        create([httpClient    : HttpClient.newHttpClient(),
+                tokenUri      : URI.create("https://example.com/token"),
+                requestTimeout: Duration.ofSeconds(3)])
+
+        then:
+        noExceptionThrown()
+    }
+
+    def "sends token requests through the given httpClient"() {
+        given: "a server that answers like the token endpoint"
+        def server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/token") { HttpExchange exchange ->
+            def body = '{"access_token":"at-1","refresh_token":"rt-1","scope":"bot","token_type":"Bearer","expires_in":"3600"}'
+                    .getBytes(StandardCharsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, body.length)
+            exchange.responseBody.withCloseable { it.write(body) }
+        }
+        server.start()
+
+        and: "a client that reaches it only as a proxy; nothing listens on the token URI's own port"
+        def httpClient = HttpClient.newBuilder()
+                .proxy(ProxySelector.of(new InetSocketAddress("127.0.0.1", server.address.port)))
+                .build()
+        def manager = create([httpClient: httpClient,
+                              tokenUri  : URI.create("http://localhost:1/token"),
+                              clock     : CLOCK])
+
+        when:
+        def token = manager.getToken()
+
+        then:
+        token.accessToken() == "at-1"
+
+        cleanup:
+        server?.stop(0)
+    }
+
+    def "rejects non-positive #field (#description)"(String field, Duration value, String description) {
+        when:
+        create([(field): value])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "$field must be positive"
+
+        where:
+        field            | value                  | description
+        "margin"         | Duration.ZERO          | "zero"
+        "margin"         | Duration.ofSeconds(-1) | "negative"
+        "safetyMargin"   | Duration.ZERO          | "zero"
+        "safetyMargin"   | Duration.ofSeconds(-1) | "negative"
+        "retryInterval"  | Duration.ZERO          | "zero"
+        "retryInterval"  | Duration.ofSeconds(-1) | "negative"
+        "connectTimeout" | Duration.ZERO          | "zero"
+        "connectTimeout" | Duration.ofSeconds(-1) | "negative"
+        "requestTimeout" | Duration.ZERO          | "zero"
+        "requestTimeout" | Duration.ofSeconds(-1) | "negative"
+    }
+
+    def "rejects tokenUri #uri"(String uri) {
+        when:
+        create([tokenUri: URI.create(uri)])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "tokenUri must be an absolute http or https URI"
+
+        where:
+        uri << ["/oauth2/v2.0/token", "ftp://example.com/token", "http:token", "http:///token"]
+    }
+
+    def "rejects empty scopes"() {
+        when:
+        create([scopes: Set.of()])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "scopes must not be empty"
+    }
+
+    def "rejects safetyMargin not less than margin (#description)"(Duration margin, Duration safetyMargin, String description) {
+        when:
+        create([margin: margin, safetyMargin: safetyMargin])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "margin must be greater than safetyMargin"
+
+        where:
+        margin                 | safetyMargin           | description
+        Duration.ofSeconds(10) | Duration.ofSeconds(11) | "greater"
+        Duration.ofSeconds(10) | Duration.ofSeconds(10) | "same"
+    }
+
+    def "issues a token with a signed JWT on the first call"() {
+        given:
+        def issued = new IssuedToken(new AccessToken("at-1", ["bot"] as Set, NOW + Duration.ofHours(1)), "rt-1")
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK])
+
+        when:
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.issue({ isJwt(it) }, ["bot"] as Set) >> issued
+        0 * endpoint.refresh(_, _)
+        token == issued.token()
+    }
+
+    def "returns the cached token while it is outside the margin (#description)"(Duration elapsed, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "time passes but the token stays outside the margin"
+        clock.instant = NOW + elapsed
+        def token = manager.getToken()
+
+        then:
+        0 * endpoint._
+        token == first.token()
+
+        where:
+        elapsed                                | description
+        Duration.ZERO                          | "right away"
+        Duration.ofMinutes(10)                 | "10 minutes later"
+        Duration.ofMinutes(55).minusSeconds(1) | "1 second before the margin"
+    }
+
+    def "refreshes and returns the new token when the cached one is #description"(Duration elapsed, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshed = issued("at-2", "rt-2", NOW + elapsed + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "time passes into the margin"
+        clock.instant = NOW + elapsed
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", ["bot"] as Set) >> refreshed
+        0 * endpoint.issue(_, _)
+        token == refreshed.token()
+
+        where:
+        elapsed                                | description
+        Duration.ofMinutes(55)                 | "exactly at the margin"
+        Duration.ofMinutes(58)                 | "inside the margin"
+        Duration.ofMinutes(59).plusSeconds(45) | "inside the safety margin"
+        Duration.ofMinutes(61)                 | "already expired"
+    }
+
+    def "propagates the failure of the first issue and retries on the next call"() {
+        given:
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK])
+        def failure = new LineWorksAuthException(400, "invalid_request", "client_id or client_secret is not valid.")
+        def recovered = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the first issue fails"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> { throw failure }
+        0 * endpoint.refresh(_, _)
+        def e = thrown(LineWorksAuthException)
+        e.is(failure)
+
+        when: "the next call tries again"
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> recovered
+        0 * endpoint.refresh(_, _)
+        token == recovered.token()
+    }
+
+    def "returns the cached token when the refresh and the reissue both fail while it is usable (#description)"(
+            Duration elapsed, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, both the refresh and the reissue fail"
+        clock.instant = NOW + elapsed
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> {
+            throw new LineWorksAuthException(401, "unauthorized_client", "Failed to get access token from request.")
+        }
+
+        then:
+        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException("Token request could not be sent", null) }
+        noExceptionThrown()
+        token == first.token()
+
+        where:
+        elapsed                                | description
+        Duration.ofMinutes(56)                 | "4 minutes left"
+        Duration.ofMinutes(59).plusSeconds(29) | "1 second before the safety margin"
+    }
+
+    def "throws when the refresh and the reissue both fail and the cached token is #description"(
+            Duration elapsed, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshFailure = new LineWorksAuthException(401, "unauthorized_client", "Failed to get access token from request.")
+        def issueFailure = new LineWorksAuthException("Token request could not be sent", null)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "both renewals fail after the token stopped being usable"
+        clock.instant = NOW + elapsed
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw refreshFailure }
+
+        then:
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        def e = thrown(LineWorksAuthException)
+        e.is(issueFailure)
+        e.suppressed.toList() == [refreshFailure]
+
+        where:
+        elapsed                                | description
+        Duration.ofMinutes(59).plusSeconds(30) | "exactly at the safety margin"
+        Duration.ofMinutes(61)                 | "already expired"
+    }
+
+    def "throws when the cached token stops being usable while the refresh and the reissue fail (#description)"(
+            Duration perRequest, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshFailure = new LineWorksAuthException(401, "unauthorized_client", "Failed to get access token from request.")
+        def issueFailure = new LineWorksAuthException("Token request could not be sent", null)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "1 second before the safety margin, both renewals fail and each one takes time"
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(29)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> {
+            clock.instant = clock.instant() + perRequest
+            throw refreshFailure
+        }
+
+        then:
+        1 * endpoint.issue(_, _) >> {
+            clock.instant = clock.instant() + perRequest
+            throw issueFailure
+        }
+        def e = thrown(LineWorksAuthException)
+        e.is(issueFailure)
+        e.suppressed.toList() == [refreshFailure]
+
+        where:
+        perRequest              | description
+        Duration.ofSeconds(10)  | "ends inside the safety margin"
+        Duration.ofSeconds(20)  | "ends past expiry"
+    }
+
+    def "warns with both causes and without the margin warning when it returns the cached token"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshFailure = new LineWorksAuthException(401, "unauthorized_client", "Failed to get access token from request.")
+        def issueFailure = new LineWorksAuthException("Token request could not be sent", null)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "inside the margin, both renewals fail"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh(_, _) >> { throw refreshFailure }
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        warnings.size() == 1
+        warnings[0].thrown.is(issueFailure)
+        warnings[0].thrown.suppressed.toList() == [refreshFailure]
+        !warnings[0].message.contains("margin")
+    }
+
+    def "warns once when the margin is not shorter than the token lifetime"() {
+        given: "a margin longer than the 1-hour tokens the endpoint issues"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, margin: Duration.ofHours(2)])
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        warnings.size() == 1
+        warnings[0].message.contains("margin")
+
+        when: "the next call, at the same time, finds the new token already inside the margin"
+        def token = manager.getToken()
+
+        then: "it renews again but does not warn again"
+        1 * endpoint.refresh("rt-1", _) >> issued("at-2", "rt-2", NOW + Duration.ofHours(1))
+        token.accessToken() == "at-2"
+        warnings.size() == 1
+    }
+
+    def "renews instead of failing when the margins are too long to add to the clock"() {
+        given: "margins the builder accepts, but which no Instant can be moved by"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint      : endpoint,
+                              clock         : clock,
+                              margin        : Duration.ofSeconds(Long.MAX_VALUE),
+                              safetyMargin  : Duration.ofSeconds(Long.MAX_VALUE - 1)])
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the next call compares the cached token with both margins"
+        def token = manager.getToken()
+
+        then: "the token is inside both, so it is renewed"
+        1 * endpoint.refresh("rt-1", _) >> issued("at-2", "rt-2", NOW + Duration.ofHours(1))
+        token.accessToken() == "at-2"
+    }
+
+    def "refreshes with the scopes the token was granted, not the configured ones"() {
+        given: "a manager configured for two scopes"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, scopes: ["bot", "user.read"] as Set])
+
+        when: "the first call is granted only one of them"
+        manager.getToken()
+
+        then: "the JWT issue requests the configured scopes"
+        1 * endpoint.issue(_, ["bot", "user.read"] as Set) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the token comes within the margin"
+        clock.instant = NOW + Duration.ofMinutes(55)
+        manager.getToken()
+
+        then: "the refresh falls back to the granted scope, as the refresh token cannot widen it"
+        1 * endpoint.refresh("rt-1", ["bot"] as Set) >> issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+        0 * endpoint._
+    }
+
+    def "keeps the narrower granted scopes when the refresh response omits scope"() {
+        given: "a server that grants only bot, and answers a refresh without scope"
+        def server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/token") { HttpExchange exchange ->
+            def request = new String(exchange.requestBody.readAllBytes(), StandardCharsets.UTF_8)
+            def body = (request.contains("grant_type=refresh_token")
+                    ? '{"access_token":"at-2","token_type":"Bearer","expires_in":"3600"}'
+                    : '{"access_token":"at-1","refresh_token":"rt-1","scope":"bot","token_type":"Bearer","expires_in":"3600"}')
+                    .getBytes(StandardCharsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, body.length)
+            exchange.responseBody.withCloseable { it.write(body) }
+        }
+        server.start()
+
+        and: "a manager configured for two scopes"
+        def clock = new MutableClock(NOW)
+        def manager = create([tokenUri: URI.create("http://127.0.0.1:${server.address.port}/token"),
+                              clock   : clock,
+                              scopes  : ["bot", "user.read"] as Set])
+
+        when: "the first token is issued, then refreshed once it comes within the margin"
+        manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(55)
+        def token = manager.getToken()
+
+        then: "the refreshed token keeps the scope that was granted, not the configured ones"
+        token.accessToken() == "at-2"
+        token.scopes() == ["bot"] as Set
+
+        cleanup:
+        server?.stop(0)
+    }
+
+    def "refreshes with the kept refresh token after the current token is invalidated"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshed = issued("at-2", "rt-2", NOW + Duration.ofMinutes(10) + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        def rejected = manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the API rejects the still fresh token"
+        clock.instant = NOW + Duration.ofMinutes(10)
+        manager.invalidate(rejected)
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> refreshed
+        0 * endpoint.issue(_, _)
+        token == refreshed.token()
+    }
+
+    def "does not fall back to the invalidated token when every renewal fails"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshFailure = new LineWorksAuthException(401, "unauthorized_client", "Failed to get access token from request.")
+        def issueFailure = new LineWorksAuthException("Token request could not be sent", null)
+
+        when: "the first call issues a token"
+        def rejected = manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the API rejects the token and both renewals fail"
+        clock.instant = NOW + Duration.ofMinutes(10)
+        manager.invalidate(rejected)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw refreshFailure }
+
+        then:
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        def e = thrown(LineWorksAuthException)
+        e.is(issueFailure)
+        e.suppressed.toList() == [refreshFailure]
+    }
+
+    def "ignores the invalidation of a token that was already replaced"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def replacement = issued("at-2", "rt-1", NOW + Duration.ofMinutes(56) + Duration.ofHours(1))
+
+        when: "a caller gets the first token"
+        def stale = manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "another caller renews it inside the margin"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> replacement
+
+        when: "the first caller's request with the old token comes back 401 after the renewal"
+        manager.invalidate(stale)
+        def token = manager.getToken()
+
+        then:
+        0 * endpoint._
+        token == replacement.token()
+    }
+
+    def "ignores an invalidation before any token was issued"() {
+        given:
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when:
+        manager.invalidate(first.token())
+        def token = manager.getToken()
+
+        then:
+        noExceptionThrown()
+        1 * endpoint.issue(_, _) >> first
+        0 * endpoint.refresh(_, _)
+        token == first.token()
+    }
+
+    def "next refresh uses #expected when the refresh response #description"(
+            String returned, String expected, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", clock.instant() + Duration.ofHours(1))
+
+        when: "the token enters the margin"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> issued("at-2", returned, clock.instant() + Duration.ofHours(1))
+
+        when: "the refreshed token enters the margin"
+        clock.instant = NOW + Duration.ofMinutes(112)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh(expected, _) >> issued("at-3", null, clock.instant() + Duration.ofHours(1))
+        0 * endpoint.issue(_, _)
+
+        where:
+        returned | expected | description
+        null     | "rt-1"   | "omits refresh_token"
+        "rt-2"   | "rt-2"   | "has a new refresh_token"
+    }
+
+    def "issues a new token with a signed JWT when the refresh fails"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def reissued = issued("at-2", "rt-2", NOW + Duration.ofMinutes(56) + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the token enters the margin and the refresh token is rejected"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> {
+            throw new LineWorksAuthException(401, "unauthorized_client", "Failed to get access token from request.")
+        }
+
+        then:
+        1 * endpoint.issue({ isJwt(it) }, ["bot"] as Set) >> reissued
+        token == reissued.token()
+    }
+
+    def "issues a new token with a signed JWT when the cached token has no refresh token"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def reissued = issued("at-2", null, NOW + Duration.ofMinutes(56) + Duration.ofHours(1))
+
+        when: "the first call issues a token without a refresh token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", null, NOW + Duration.ofHours(1))
+
+        when: "the token enters the margin"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        def token = manager.getToken()
+
+        then:
+        0 * endpoint.refresh(_, _)
+        1 * endpoint.issue({ isJwt(it) }, ["bot"] as Set) >> reissued
+        token == reissued.token()
+    }
+
+    def "returns the cached token without a refresh token when the reissue fails while it is usable"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", null, NOW + Duration.ofHours(1))
+        def issueFailure = new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+
+        when: "the first call issues a token without a refresh token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, the reissue fails"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        def token = manager.getToken()
+
+        then:
+        0 * endpoint.refresh(_, _)
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        noExceptionThrown()
+        token == first.token()
+        warnings.size() == 1
+        warnings[0].message.startsWith("Token reissue failed; returning the cached token")
+        warnings[0].thrown.is(issueFailure)
+        warnings[0].thrown.suppressed.length == 0
+    }
+
+    def "throws without a refresh token when the reissue fails and the cached token is within the safety margin"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def issueFailure = new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+
+        when: "the first call issues a token without a refresh token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", null, NOW + Duration.ofHours(1))
+
+        when: "inside the safety margin, the reissue fails"
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        manager.getToken()
+
+        then:
+        0 * endpoint.refresh(_, _)
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        def e = thrown(LineWorksAuthException)
+        e.is(issueFailure)
+        warnings.empty
+    }
+
+    def "issues only once when #threads threads ask for the first token at the same time"(int threads) {
+        given:
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def issueCalls = new AtomicInteger()
+        List<Thread> callers = Collections.synchronizedList(new ArrayList<Thread>())
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    issueCalls.incrementAndGet()
+                    // Hold the request until every other caller is parked, so they all overlap with it.
+                    awaitParked(callers.findAll { it != Thread.currentThread() })
+                    first
+                },
+                refresh: { String refreshToken, Set<String> requested -> throw new IllegalStateException("unexpected refresh") }
+        ] as TokenEndpoint
+        def manager = create([endpoint: endpoint, clock: CLOCK])
+
+        when:
+        def tokens = runTogether(threads) {
+            callers << Thread.currentThread()
+        } { manager.getToken() }
+
+        then:
+        issueCalls.get() == 1
+        tokens.every { it == first.token() }
+
+        where:
+        threads | _
+        2       | _
+        8       | _
+    }
+
+    def "only one of #threads threads refreshes while the others keep the usable token without waiting"(int threads) {
+        given:
+        def clock = new MutableClock(NOW)
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def refreshed = issued("at-2", "rt-2", NOW + Duration.ofMinutes(56) + Duration.ofHours(1))
+        def refreshCalls = new AtomicInteger()
+        def othersReturned = new CountDownLatch(threads - 1)
+        boolean othersReturnedDuringRefresh = false
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested -> first },
+                refresh: { String refreshToken, Set<String> requested ->
+                    refreshCalls.incrementAndGet()
+                    // The other callers must get the cached token while this request is still running.
+                    othersReturnedDuringRefresh = othersReturned.await(5, TimeUnit.SECONDS)
+                    refreshed
+                }
+        ] as TokenEndpoint
+        def manager = create([endpoint: endpoint, clock: clock])
+        manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(56)
+
+        when:
+        def tokens = runTogether(threads, {}) {
+            def token = manager.getToken()
+            if (token == first.token()) othersReturned.countDown()
+            token
+        }
+
+        then:
+        refreshCalls.get() == 1
+        othersReturnedDuringRefresh
+        tokens.count { it == first.token() } == threads - 1
+        tokens.count { it == refreshed.token() } == 1
+
+        where:
+        threads | _
+        2       | _
+        8       | _
+    }
+
+    def "shares a failed first issue among #threads callers waiting for it, then retries on the next call"(
+            int threads) {
+        given:
+        def failure = new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+        def recovered = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def issueCalls = new AtomicInteger()
+        LineWorksTokenManager manager
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    if (issueCalls.incrementAndGet() > 1) return recovered
+                    // Fail only once every other caller is queued on the lock, so they all wait for this request.
+                    awaitQueued(manager, threads - 1)
+                    throw failure
+                },
+                refresh: { String refreshToken, Set<String> requested -> throw new IllegalStateException("unexpected refresh") }
+        ] as TokenEndpoint
+        manager = create([endpoint: endpoint, clock: CLOCK])
+
+        when:
+        def outcomes = runTogether(threads, {}) {
+            try {
+                manager.getToken()
+            } catch (LineWorksAuthException e) {
+                e
+            }
+        }
+
+        then: "one request, and every caller gets its failure"
+        issueCalls.get() == 1
+        outcomes.count { it.is(failure) } == 1
+
+        and: "the waiting callers get their own copies of it"
+        def copies = outcomes.findAll { !it.is(failure) }
+        copies.size() == threads - 1
+        copies.every {
+            it instanceof LineWorksAuthException
+                    && it.cause.is(failure)
+                    && it.status == 503
+                    && it.error == "temporarily_unavailable"
+                    && it.message == "Token renewal failed in a concurrent call: " + failure.message
+        }
+        copies.every { copy -> copies.count { it.is(copy) } == 1 }
+
+        when: "the next call tries again"
+        def token = manager.getToken()
+
+        then:
+        issueCalls.get() == 2
+        token == recovered.token()
+
+        where:
+        threads | _
+        2       | _
+        8       | _
+    }
+
+    def "shares a failed first issue that is not a LineWorksAuthException as it is among #threads callers"(
+            int threads) {
+        given: "a programming error, such as a signing failure, rather than a token request failure"
+        def failure = new IllegalStateException("Failed to sign JWT with RS256")
+        def issueCalls = new AtomicInteger()
+        LineWorksTokenManager manager
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    issueCalls.incrementAndGet()
+                    // Fail only once every other caller is queued on the lock, so they all wait for this request.
+                    awaitQueued(manager, threads - 1)
+                    throw failure
+                },
+                refresh: { String refreshToken, Set<String> requested -> throw new IllegalStateException("unexpected refresh") }
+        ] as TokenEndpoint
+        manager = create([endpoint: endpoint, clock: CLOCK])
+
+        when:
+        def outcomes = runTogether(threads, {}) {
+            try {
+                manager.getToken()
+            } catch (IllegalStateException e) {
+                e
+            }
+        }
+
+        then: "one request, and every caller gets the same instance, not a LineWorksAuthException copy"
+        issueCalls.get() == 1
+        outcomes.every { it.is(failure) }
+
+        where:
+        threads | _
+        2       | _
+        8       | _
+    }
+
+    def "returns the cached token without a request within the retry interval after a failed renewal"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+        def failed = NOW + Duration.ofMinutes(56)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, both the refresh and the reissue fail"
+        clock.instant = failed
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
+        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+
+        when: "a call within the retry interval"
+        clock.instant = failed + Duration.ofSeconds(9)
+        def kept = manager.getToken()
+
+        then: "sends no request"
+        0 * endpoint._
+        kept == first.token()
+
+        when: "a call once the retry interval has passed"
+        clock.instant = failed + Duration.ofSeconds(10)
+        def renewed = manager.getToken()
+
+        then: "tries again"
+        1 * endpoint.refresh("rt-1", _) >> second
+        renewed == second.token()
+    }
+
+    def "keeps the cached token after a failed renewal with the longest retry interval"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, retryInterval: Duration.ofSeconds(Long.MAX_VALUE)])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def failed = NOW + Duration.ofMinutes(56)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, both the refresh and the reissue fail"
+        clock.instant = failed
+        def kept = manager.getToken()
+
+        then: "the cached token is returned"
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
+        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        kept == first.token()
+
+        when: "a later call while the token is still usable"
+        clock.instant = failed + Duration.ofMinutes(1)
+        def again = manager.getToken()
+
+        then: "sends no request"
+        0 * endpoint._
+        again == first.token()
+    }
+
+    def "retries as soon as the cached token stops being usable, even within the retry interval"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "both renewals fail 39 seconds before expiry"
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(21)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
+        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+
+        when: "9 seconds later the cached token reaches the safety margin, within the retry interval"
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        def renewed = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> second
+        renewed == second.token()
+    }
+
+    def "does not wait for the retry interval after an interrupted refresh"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, the refresh is interrupted"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        def kept
+        try {
+            kept = manager.getToken()
+        } finally {
+            Thread.interrupted()
+        }
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> {
+            Thread.currentThread().interrupt()
+            throw new LineWorksAuthException("Token request was interrupted", new InterruptedException())
+        }
+        kept == first.token()
+
+        when: "the next call, a second later"
+        clock.instant = NOW + Duration.ofMinutes(56).plusSeconds(1)
+        def renewed = manager.getToken()
+
+        then: "tries again at once"
+        1 * endpoint.refresh("rt-1", _) >> second
+        renewed == second.token()
+    }
+
+    def "does not share an interrupted renewal with the callers waiting for it"() {
+        given:
+        def interrupted = new LineWorksAuthException("Token request was interrupted", new InterruptedException())
+        def recovered = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def issueCalls = new AtomicInteger()
+        LineWorksTokenManager manager
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    if (issueCalls.incrementAndGet() > 1) return recovered
+                    // Interrupt only once the other caller is queued on the lock, so it waits for this request.
+                    awaitQueued(manager, 1)
+                    Thread.currentThread().interrupt()
+                    throw interrupted
+                },
+                refresh: { String refreshToken, Set<String> requested -> throw new IllegalStateException("unexpected refresh") }
+        ] as TokenEndpoint
+        manager = create([endpoint: endpoint, clock: CLOCK])
+
+        when:
+        def outcomes = runTogether(2, {}) {
+            try {
+                manager.getToken()
+            } catch (LineWorksAuthException e) {
+                // Clear the flag so the pool thread is not left interrupted.
+                assert Thread.interrupted()
+                e
+            }
+        }
+
+        then: "the interrupted caller gets its failure, and the waiting one renews on its own"
+        issueCalls.get() == 2
+        outcomes.count { it.is(interrupted) } == 1
+        outcomes.count { it == recovered.token() } == 1
+    }
+
+    def "returns the cached token without reissuing when the refresh is interrupted while it is usable"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def interrupted = new LineWorksAuthException("Token request was interrupted", new InterruptedException())
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, the refresh is interrupted"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        def token
+        boolean interruptKept
+        try {
+            token = manager.getToken()
+        } finally {
+            interruptKept = Thread.interrupted()
+        }
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> {
+            Thread.currentThread().interrupt()
+            throw interrupted
+        }
+        0 * endpoint.issue(_, _)
+        token == first.token()
+        interruptKept
+
+        and:
+        warnings.size() == 1
+        warnings[0].message.startsWith("Token refresh was interrupted")
+        warnings[0].thrown.is(interrupted)
+    }
+
+    def "throws the interrupted refresh without reissuing when the cached token is not usable"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def interrupted = new LineWorksAuthException("Token request was interrupted", new InterruptedException())
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "at the safety margin, the refresh is interrupted"
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        boolean interruptKept
+        try {
+            manager.getToken()
+        } finally {
+            interruptKept = Thread.interrupted()
+        }
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> {
+            Thread.currentThread().interrupt()
+            throw interrupted
+        }
+        0 * endpoint.issue(_, _)
+        def e = thrown(LineWorksAuthException)
+        e.is(interrupted)
+        interruptKept
+    }
+
+    /** Waits until {@code count} threads are queued on the manager's lock, up to 5 seconds. */
+    static void awaitQueued(LineWorksTokenManager manager, int count) {
+        def deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (manager.@lock.queueLength < count && System.nanoTime() < deadline) {
+            Thread.sleep(10)
+        }
+    }
+
+    /** Starts {@code threads} callers at once and returns their results; {@code register} runs before the start. */
+    static List runTogether(int threads, Closure register, Closure call) {
+        def pool = Executors.newFixedThreadPool(threads)
+        def ready = new CountDownLatch(threads)
+        def start = new CountDownLatch(1)
+        try {
+            def futures = (1..threads).collect {
+                pool.submit({
+                    register()
+                    ready.countDown()
+                    start.await()
+                    call()
+                } as Callable)
+            }
+            assert ready.await(5, TimeUnit.SECONDS)
+            start.countDown()
+            futures.collect { it.get(5, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    /** Waits until every thread is parked (for example on the manager's lock), up to 5 seconds. */
+    static void awaitParked(Collection<Thread> threads) {
+        def deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            if (threads.every { it.state in [Thread.State.WAITING, Thread.State.TIMED_WAITING, Thread.State.BLOCKED] }) return
+            Thread.sleep(10)
+        }
+    }
+
+    static boolean isJwt(String value) {
+        value.split(/\./).length == 3
+    }
+
+    static IssuedToken issued(String accessToken, String refreshToken, Instant expiresAt) {
+        new IssuedToken(new AccessToken(accessToken, ["bot"] as Set, expiresAt), refreshToken)
+    }
+
+
+    static LineWorksTokenManager create(Map overrides = [:]) {
+        def args = DEFAULTS + overrides
+        def builder = LineWorksTokenManager.builder(args.credentials, args.scopes)
+        if (overrides.containsKey('endpoint')) builder.endpoint(overrides.endpoint)
+        if (overrides.containsKey('margin')) builder.margin(overrides.margin)
+        if (overrides.containsKey('safetyMargin')) builder.safetyMargin(overrides.safetyMargin)
+        if (overrides.containsKey('retryInterval')) builder.retryInterval(overrides.retryInterval)
+        if (overrides.containsKey('tokenUri')) builder.tokenUri(overrides.tokenUri)
+        if (overrides.containsKey('connectTimeout')) builder.connectTimeout(overrides.connectTimeout)
+        if (overrides.containsKey('requestTimeout')) builder.requestTimeout(overrides.requestTimeout)
+        if (overrides.containsKey('clock')) builder.clock(overrides.clock)
+        if (overrides.containsKey('httpClient')) builder.httpClient(overrides.httpClient)
+        builder.build()
+    }
+}
