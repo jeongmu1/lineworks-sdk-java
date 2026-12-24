@@ -275,7 +275,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
 
     /**
      * Replaces every secret this request sent with {@code ***}: the server may repeat a rejected value in its error
-     * text, which would otherwise reach the exception message and the logs.
+     * text, raw or form-encoded as it was sent, which would otherwise reach the exception message and the logs.
      */
     private static String mask(String text, Map<String, String> form) {
         if (text == null) return null;
@@ -283,6 +283,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         for (String field : SECRET_FIELDS) {
             String value = form.get(field);
             if (value != null && !value.isEmpty()) {
+                // Replace the encoded form first, so masking the raw value cannot break up an encoded match.
+                masked = masked.replace(URLEncoder.encode(value, StandardCharsets.UTF_8), "***");
                 masked = masked.replace(value, "***");
             }
         }

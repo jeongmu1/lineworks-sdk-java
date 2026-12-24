@@ -411,6 +411,37 @@ class HttpTokenEndpointSpec extends Specification {
         "refresh" | "refresh_token" | "jp1-refresh-value"
     }
 
+    def "#call masks the form-encoded #field when the error response echoes it"(String call, String field) {
+        given: "a secret that changes when form-encoded, echoed encoded in both error fields"
+        def secret = "a+b/c="
+        def encoded = URLEncoder.encode(secret, StandardCharsets.UTF_8)
+        respond(400, '{"error":"bad ' + encoded + '","error_description":"rejected ' + encoded + '"}')
+        def credentials = field == "client_secret"
+                ? new ServiceAccountCredentials("client-id", secret, "sa@example", TestKeys.pkcs8Pem())
+                : TestKeys.credentials()
+        def endpoint = create(
+                uri: URI.create("http://127.0.0.1:${server.address.port}/token"), credentials: credentials)
+
+        when:
+        call == "issue"
+                ? endpoint.issue("jwt", SCOPES)
+                : endpoint.refresh(field == "refresh_token" ? secret : "rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        encoded != secret
+        e.error == "bad ***"
+        e.message == "Token request failed with HTTP 400: bad *** (rejected ***)"
+        !e.message.contains(encoded)
+        !e.message.contains(secret)
+
+        where:
+        call      | field
+        "issue"   | "client_secret"
+        "refresh" | "client_secret"
+        "refresh" | "refresh_token"
+    }
+
     // Step 5: transport failures
 
     def "wraps a refused connection"() {
