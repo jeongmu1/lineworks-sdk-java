@@ -7,18 +7,19 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Minimal parser for flat JSON objects, such as token endpoint responses.
+ * Minimal JSON support for this package: parses flat objects, such as token endpoint responses, and quotes strings,
+ * such as JWT claim values.
  *
  * <p>Values may be strings, numbers ({@link Long}, or {@link BigDecimal} for fractions, exponents and values outside
  * the {@code long} range), booleans or {@code null}. Nested objects and arrays are rejected. Error messages give the
  * position only, never the input, because responses carry tokens.
  */
-final class JsonParser {
+final class Json {
 
     private final String input;
     private int pos;
 
-    private JsonParser(String input) {
+    private Json(String input) {
         this.input = input;
     }
 
@@ -32,7 +33,7 @@ final class JsonParser {
      */
     static Map<String, Object> parseObject(String json) {
         Objects.requireNonNull(json, "json must not be null");
-        JsonParser parser = new JsonParser(json);
+        Json parser = new Json(json);
         parser.skipWhitespace();
         Map<String, Object> object = parser.readObject();
         parser.skipWhitespace();
@@ -40,6 +41,34 @@ final class JsonParser {
             throw parser.error("unexpected content after the object");
         }
         return Collections.unmodifiableMap(object);
+    }
+
+    /**
+     * Returns {@code value} as a JSON string literal, including the surrounding quotes.
+     *
+     * <p>Escapes {@code "}, {@code \} and control characters below U+0020; other characters are kept as is.
+     *
+     * @param value the string to quote
+     * @return the JSON string literal
+     * @throws NullPointerException if {@code value} is {@code null}
+     */
+    static String quote(String value) {
+        Objects.requireNonNull(value, "value must not be null");
+        StringBuilder out = new StringBuilder(value.length() + 2).append('"');
+        for (char c : value.toCharArray()) {
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                default -> {
+                    if (c < 0x20) {
+                        out.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        out.append(c);
+                    }
+                }
+            }
+        }
+        return out.append('"').toString();
     }
 
     private Map<String, Object> readObject() {

@@ -140,7 +140,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     private IssuedToken toIssuedToken(HttpResponse<String> response, Set<String> requestedScopes) {
         Map<String, Object> json;
         try {
-            json = JsonParser.parseObject(response.body());
+            json = Json.parseObject(response.body());
         } catch (IllegalArgumentException e) {
             throw malformed(response, "body is not a JSON object");
         }
@@ -194,7 +194,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     private static LineWorksAuthException toException(HttpResponse<String> response) {
         Map<String, Object> json;
         try {
-            json = JsonParser.parseObject(response.body());
+            json = Json.parseObject(response.body());
         } catch (IllegalArgumentException e) {
             json = Map.of();
         }

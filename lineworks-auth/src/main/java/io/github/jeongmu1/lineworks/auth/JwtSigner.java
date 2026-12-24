@@ -53,8 +53,8 @@ final class JwtSigner {
     String sign() {
         long iat = clock.instant().getEpochSecond();
         long exp = iat + LIFETIME.toSeconds();
-        String claims = base64Url("{\"iss\":\"" + escape(clientId) + "\",\"sub\":\"" + escape(serviceAccountId)
-                + "\",\"iat\":" + iat + ",\"exp\":" + exp + "}");
+        String claims = base64Url("{\"iss\":" + Json.quote(clientId) + ",\"sub\":" + Json.quote(serviceAccountId)
+                + ",\"iat\":" + iat + ",\"exp\":" + exp + "}");
         String signingInput = HEADER + "." + claims;
         return signingInput + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(rs256(signingInput));
     }
@@ -84,24 +84,6 @@ final class JwtSigner {
             // The cause is dropped on purpose: Base64 errors quote the offending key character.
             throw new IllegalArgumentException("privateKey is not a valid RSA PKCS#8 key");
         }
-    }
-
-    private static String escape(String value) {
-        StringBuilder out = new StringBuilder(value.length());
-        for (char c : value.toCharArray()) {
-            switch (c) {
-                case '"' -> out.append("\\\"");
-                case '\\' -> out.append("\\\\");
-                default -> {
-                    if (c < 0x20) {
-                        out.append(String.format("\\u%04x", (int) c));
-                    } else {
-                        out.append(c);
-                    }
-                }
-            }
-        }
-        return out.toString();
     }
 
     private static String base64Url(String json) {

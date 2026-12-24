@@ -2,14 +2,14 @@ package io.github.jeongmu1.lineworks.auth
 
 import spock.lang.Specification
 
-class JsonParserSpec extends Specification {
+class JsonSpec extends Specification {
 
     def "parses a real token response"() {
         given:
         def json = '{"access_token":"jp1AAA","refresh_token":"jp1BBB","scope":"bot","token_type":"Bearer","expires_in":"3600"}'
 
         expect:
-        JsonParser.parseObject(json) == [
+        Json.parseObject(json) == [
                 access_token : "jp1AAA",
                 refresh_token: "jp1BBB",
                 scope        : "bot",
@@ -23,7 +23,7 @@ class JsonParserSpec extends Specification {
         def json = '{"error_description":"client_id or client_secret is not valid.","error":"invalid_request","error_uri":"See document on https://developers.worksmobile.com/docs/auth-oauth"}'
 
         when:
-        def map = JsonParser.parseObject(json)
+        def map = Json.parseObject(json)
 
         then:
         map.error == "invalid_request"
@@ -32,7 +32,7 @@ class JsonParserSpec extends Specification {
 
     def "decodes string escape #description"(String escaped, String decoded, String description) {
         expect:
-        JsonParser.parseObject('{"v":"' + escaped + '"}').v == decoded
+        Json.parseObject('{"v":"' + escaped + '"}').v == decoded
 
         where:
         escaped    | decoded | description
@@ -50,7 +50,7 @@ class JsonParserSpec extends Specification {
 
     def "reads number #text as #type.simpleName"(String text, Object value, Class<?> type) {
         when:
-        def parsed = JsonParser.parseObject('{"n":' + text + '}').n
+        def parsed = Json.parseObject('{"n":' + text + '}').n
 
         then:
         parsed == value
@@ -68,7 +68,7 @@ class JsonParserSpec extends Specification {
 
     def "reads literals"() {
         when:
-        def map = JsonParser.parseObject('{"t":true,"f":false,"n":null}')
+        def map = Json.parseObject('{"t":true,"f":false,"n":null}')
 
         then:
         map.t == true
@@ -79,18 +79,18 @@ class JsonParserSpec extends Specification {
 
     def "allows whitespace between tokens and an empty object"() {
         expect:
-        JsonParser.parseObject(' \n{ "a" :\t"b" ,\r\n "c": 1 }\n ') == [a: "b", c: 1L]
-        JsonParser.parseObject("{}") == [:]
+        Json.parseObject(' \n{ "a" :\t"b" ,\r\n "c": 1 }\n ') == [a: "b", c: 1L]
+        Json.parseObject("{}") == [:]
     }
 
     def "keeps the last value of a repeated key"() {
         expect:
-        JsonParser.parseObject('{"a":1,"a":2}') == [a: 2L]
+        Json.parseObject('{"a":1,"a":2}') == [a: 2L]
     }
 
     def "returns an unmodifiable map"() {
         when:
-        JsonParser.parseObject('{"a":1}').put("b", 2)
+        Json.parseObject('{"a":1}').put("b", 2)
 
         then:
         thrown(UnsupportedOperationException)
@@ -98,7 +98,7 @@ class JsonParserSpec extends Specification {
 
     def "rejects #description"(String json, String description) {
         when:
-        JsonParser.parseObject(json)
+        Json.parseObject(json)
 
         then:
         def e = thrown(IllegalArgumentException)
@@ -128,16 +128,48 @@ class JsonParserSpec extends Specification {
 
     def "error message does not echo the input"() {
         when:
-        JsonParser.parseObject('{"access_token":"secret-token-value"')
+        Json.parseObject('{"access_token":"secret-token-value"')
 
         then:
         def e = thrown(IllegalArgumentException)
         !e.message.contains("secret-token-value")
     }
 
+    def "quote escapes #description"(String value, String expected, String description) {
+        expect:
+        Json.quote(value) == expected
+
+        where:
+        value     | expected              | description
+        "plain"   | '"plain"'             | "nothing in plain text"
+        ""        | '""'                  | "nothing in an empty string"
+        'a"b'     | '"a\\"b"'             | "a quote"
+        'a\\b'    | '"a\\\\b"'            | "a backslash"
+        "a\nb\tc" | '"a\\u000ab\\u0009c"' | "control characters as unicode escapes"
+        "\u0000"  | '"\\u0000"'           | "the null character"
+        "한글 é"    | '"한글 é"'              | "nothing in non-ASCII text"
+    }
+
+    def "quoted values parse back to the original"(String value) {
+        expect:
+        Json.parseObject('{"v":' + Json.quote(value) + '}').v == value
+
+        where:
+        value << ["plain", 'a"b', 'a\\b', "a\nb\u001fc", "한글"]
+    }
+
+    def "quote rejects null"() {
+        when:
+        Json.quote(null)
+
+        then:
+        def e = thrown(NullPointerException)
+        e.message == "value must not be null"
+    }
+
     def "rejects null input"() {
         when:
-        JsonParser.parseObject(null)
+        Json.parseObject(null)
 
         then:
         thrown(NullPointerException)
