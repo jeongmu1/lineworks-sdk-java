@@ -24,10 +24,15 @@ public record AccessToken(String accessToken, Set<String> scopes, Instant expire
      * @param expiresAt the expiry instant
      * @throws NullPointerException if {@code accessToken}, {@code scopes}, {@code expiresAt} or any scope is
      *     {@code null}
-     * @throws IllegalArgumentException if {@code accessToken} is blank
+     * @throws IllegalArgumentException if {@code accessToken} is blank or contains a control character, such as CR
+     *     or LF
      */
     public AccessToken {
         Checks.requireText(accessToken, "accessToken");
+        // A CR or LF would make the HTTP client reject the Authorization header with the token in its message.
+        if (Checks.hasControl(accessToken)) {
+            throw new IllegalArgumentException("accessToken must not contain control characters");
+        }
         Objects.requireNonNull(scopes, "scopes must not be null");
         Objects.requireNonNull(expiresAt, "expiresAt must not be null");
         scopes = Set.copyOf(scopes);

@@ -62,6 +62,17 @@ final class Checks {
     }
 
     /**
+     * Returns whether text contains a control character: C0, DEL or C1, as {@link Character#isISOControl(int)}
+     * defines them.
+     *
+     * @param text the text to test
+     * @return {@code true} if it contains a control character
+     */
+    static boolean hasControl(String text) {
+        return text.codePoints().anyMatch(Character::isISOControl);
+    }
+
+    /**
      * Splits text on whitespace, as defined by {@link #isSpace(int)}, dropping empty parts.
      *
      * @param text the text to split
@@ -97,7 +108,7 @@ final class Checks {
         for (String scope : scopes) {
             Objects.requireNonNull(scope, "scopes must not contain null");
             splitOnSpace(scope).forEach(part -> {
-                if (part.codePoints().anyMatch(Character::isISOControl)) {
+                if (hasControl(part)) {
                     throw new IllegalArgumentException(
                             "scopes must not contain control characters: \"" + escapeControls(part) + "\"");
                 }

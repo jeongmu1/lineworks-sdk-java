@@ -38,6 +38,32 @@ class AccessTokenSpec extends Specification {
         thrown(NullPointerException)
     }
 
+    def "rejects an accessToken with a control character (#description)"(String value, String description) {
+        when:
+        new AccessToken(value, Set.of(), EXPIRES_AT)
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "accessToken must not contain control characters"
+        !e.message.contains("secret")
+
+        where:
+        value            | description
+        "secret-at\r\n"  | "CR LF"
+        "secret\nat"     | "LF inside"
+        "secret-at\u0000" | "NUL"
+        "secret-at\u007F" | "DEL"
+        "secret-at\u0085" | "C1 control"
+    }
+
+    def "accepts an accessToken with the characters a real token uses"() {
+        when:
+        def token = new AccessToken("jp1AbC-._~+/xyz=", Set.of(), EXPIRES_AT)
+
+        then:
+        token.authorizationHeader() == "Bearer jp1AbC-._~+/xyz="
+    }
+
     def "rejects blank accessToken (#description)"(String value, String description) {
         when:
         new AccessToken(value, Set.of(), EXPIRES_AT)

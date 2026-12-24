@@ -635,6 +635,7 @@ class HttpTokenEndpointSpec extends Specification {
         e.error == null
         e.message == "Malformed token response (HTTP 200): " + reason
         !e.message.contains("secret-at")
+        !e.message.contains("secret-rt")
         e.cause == null
 
         where:
@@ -647,6 +648,12 @@ class HttpTokenEndpointSpec extends Specification {
         '{"access_token":"secret-at","expires_in":0}'   | "invalid expires_in"        | "zero expires_in"
         '{"access_token":"secret-at","expires_in":9223372036854775807}' | "invalid expires_in" | "overflowing expires_in"
         '{"access_token":"secret-at","expires_in":32000000000000000}'   | "invalid expires_in" | "expires_in past Instant.MAX"
+        '{"access_token":"secret-at\\r\\n","expires_in":"3600"}'        | "access_token contains control characters" | "CR LF in access_token"
+        '{"access_token":"secret\\nat","expires_in":"3600"}'            | "access_token contains control characters" | "LF inside access_token"
+        '{"access_token":"secret-at\\u0000","expires_in":"3600"}'       | "access_token contains control characters" | "NUL in access_token"
+        '{"access_token":"secret-at\\u007F","expires_in":"3600"}'       | "access_token contains control characters" | "DEL in access_token"
+        '{"access_token":"ok","refresh_token":"secret-rt\\r\\n","expires_in":"3600"}' | "refresh_token contains control characters" | "CR LF in refresh_token"
+        '{"access_token":"ok","refresh_token":"secret-rt\\u0085","expires_in":"3600"}'  | "refresh_token contains control characters" | "C1 control in refresh_token"
     }
 
     // Step 4: error response

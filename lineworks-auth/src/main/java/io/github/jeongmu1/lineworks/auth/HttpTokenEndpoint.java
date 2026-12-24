@@ -281,9 +281,16 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         if (!(json.get("access_token") instanceof String accessToken) || accessToken.isBlank()) {
             throw malformed(response, "missing access_token");
         }
+        // Checked here as well as in AccessToken, so a broken token is reported as a malformed response.
+        if (Checks.hasControl(accessToken)) {
+            throw malformed(response, "access_token contains control characters");
+        }
         long expiresIn = expiresIn(response, json.get("expires_in"));
         // A blank refresh_token is treated like an absent one: the caller keeps its current refresh token.
         String refreshToken = json.get("refresh_token") instanceof String value && !value.isBlank() ? value : null;
+        if (refreshToken != null && Checks.hasControl(refreshToken)) {
+            throw malformed(response, "refresh_token contains control characters");
+        }
         // A blank scope is treated like an absent one: the token keeps the expected scopes.
         Set<String> scopes = json.get("scope") instanceof String value && !value.isBlank()
                 ? grantedScopes(splitScopes(value), expectedScopes, expectedBasis)
