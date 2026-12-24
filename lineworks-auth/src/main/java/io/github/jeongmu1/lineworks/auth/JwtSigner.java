@@ -72,7 +72,10 @@ final class JwtSigner {
 
     private static RSAPrivateKey parsePrivateKey(String pem) {
         String text = pem.strip();
-        if (!text.startsWith(PEM_BEGIN) || !text.endsWith(PEM_END)) {
+        // The length check rejects markers that overlap, such as "-----BEGIN PRIVATE KEY-----END PRIVATE KEY-----".
+        if (text.length() < PEM_BEGIN.length() + PEM_END.length()
+                || !text.startsWith(PEM_BEGIN)
+                || !text.endsWith(PEM_END)) {
             throw new IllegalArgumentException("privateKey is not a PKCS#8 PEM (expected '" + PEM_BEGIN + "')");
         }
         String body = text.substring(PEM_BEGIN.length(), text.length() - PEM_END.length())

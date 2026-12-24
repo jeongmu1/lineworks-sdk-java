@@ -81,11 +81,12 @@ class JwtSignerSpec extends Specification {
         e.cause == null
 
         where:
-        description      | pem
-        "a non-PEM value" | "not a key"
-        "a PKCS#1 header" | TestKeys.pkcs8Pem().replace("PRIVATE KEY", "RSA PRIVATE KEY")
-        "broken Base64"  | "-----BEGIN PRIVATE KEY-----\n${keyBody()}!!\n-----END PRIVATE KEY-----"
-        "an EC key"      | TestKeys.pkcs8Pem(TestKeys.EC)
+        description           | pem
+        "a non-PEM value"     | "not a key"
+        "a PKCS#1 header"     | TestKeys.pkcs8Pem().replace("PRIVATE KEY", "RSA PRIVATE KEY")
+        "broken Base64"       | "-----BEGIN PRIVATE KEY-----\n${keyBody()}!!\n-----END PRIVATE KEY-----"
+        "an EC key"           | TestKeys.pkcs8Pem(TestKeys.EC)
+        "overlapping markers" | "-----BEGIN PRIVATE KEY-----END PRIVATE KEY-----"
     }
 
     def "accepts CRLF line endings and indentation"() {
