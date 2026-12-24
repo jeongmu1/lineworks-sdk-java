@@ -27,6 +27,17 @@ class AccessTokenSpec extends Specification {
         field << ["accessToken", "scopes", "expiresAt"]
     }
 
+    def "rejects scopes containing null"() {
+        given: "a set that allows null, built before the call so the constructor is what rejects it"
+        def scopes = new HashSet<String>(["bot", null])
+
+        when:
+        new AccessToken(ACCESS_TOKEN, scopes, EXPIRES_AT)
+
+        then:
+        thrown(NullPointerException)
+    }
+
     def "rejects blank accessToken (#description)"(String value, String description) {
         when:
         new AccessToken(value, Set.of(), EXPIRES_AT)
@@ -75,6 +86,14 @@ class AccessTokenSpec extends Specification {
         EXPIRES_AT.minusSeconds(1) || false
         EXPIRES_AT                 || true
         EXPIRES_AT.plusSeconds(1)  || true
+    }
+
+    def "isExpired rejects null"() {
+        when:
+        token().isExpired(null)
+
+        then:
+        thrown(NullPointerException)
     }
 
     def "with a 5-minute margin, #remaining before expiry counts as expired: #expiredWithMargin"(
