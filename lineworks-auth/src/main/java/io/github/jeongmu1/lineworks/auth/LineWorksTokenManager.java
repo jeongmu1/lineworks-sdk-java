@@ -8,6 +8,32 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 
+/**
+ * Obtains, caches and renews LINE WORKS access tokens with service account (JWT) authentication.
+ *
+ * <p>The first {@link #getToken()} call issues a token with a signed JWT. The token is cached and returned until it
+ * comes within the {@linkplain Builder#margin(Duration) margin} of its expiry, then it is renewed:
+ *
+ * <ol>
+ *   <li>with the refresh token, keeping the previous refresh token when the response omits a new one;
+ *   <li>with a new JWT if the refresh fails for any reason;
+ *   <li>if both fail, the cached token is still returned while it is outside the
+ *       {@linkplain Builder#safetyMargin(Duration) safety margin}; otherwise the failure is thrown.
+ * </ol>
+ *
+ * <p>Only one renewal runs at a time. While it runs, other callers get the cached token if it is outside the safety
+ * margin, and wait for the renewal otherwise.
+ *
+ * <p>Create one instance per app and share it. Do not share its refresh token with other instances or servers: with
+ * Refresh Token Rotation off, each refresh revokes the access token previously refreshed from the same refresh token.
+ *
+ * <pre>{@code
+ * LineWorksTokenManager tokens = LineWorksTokenManager.builder(credentials, Set.of("bot")).build();
+ * AccessToken token = tokens.getToken();
+ * }</pre>
+ *
+ * <p>This class is thread-safe.
+ */
 public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     static final Duration DEFAULT_MARGIN = Duration.ofMinutes(5);
