@@ -36,6 +36,9 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     /** Form fields that carry a credential or a token and must never appear in an exception. */
     private static final List<String> SECRET_FIELDS = List.of("client_secret", "assertion", "refresh_token");
 
+    /** The longest request timeout, in whole milliseconds, that the deadline on the response can hold. */
+    private static final Duration MAX_REQUEST_TIMEOUT = Duration.ofMillis(Long.MAX_VALUE);
+
     private final HttpClient httpClient;
     private final URI uri;
     private final String clientId;
@@ -56,6 +59,10 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         this.clientId = credentials.clientId();
         this.clientSecret = credentials.clientSecret();
         this.requestTimeout = Checks.requirePositive(requestTimeout, "requestTimeout");
+        // The deadline on get() is in milliseconds; reject a longer timeout now rather than after the request is sent.
+        if (requestTimeout.compareTo(MAX_REQUEST_TIMEOUT) > 0) {
+            throw new IllegalArgumentException("requestTimeout is too large");
+        }
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
@@ -69,7 +76,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      * @param clock the clock used to compute the token expiry
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
-     * @throws IllegalArgumentException if {@code uri} is not an absolute http(s) URI or a timeout is not positive
+     * @throws IllegalArgumentException if {@code uri} is not an absolute http(s) URI, a timeout is not positive, or
+     *     {@code requestTimeout} is longer than {@link Long#MAX_VALUE} milliseconds
      */
     static HttpTokenEndpoint create(
             ServiceAccountCredentials credentials,
@@ -94,7 +102,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      * @param clock the clock used to compute the token expiry
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
-     * @throws IllegalArgumentException if {@code uri} is not an absolute http(s) URI or the timeout is not positive
+     * @throws IllegalArgumentException if {@code uri} is not an absolute http(s) URI, or the timeout is not positive
+     *     or is longer than {@link Long#MAX_VALUE} milliseconds
      */
     static HttpTokenEndpoint withHttpClient(
             ServiceAccountCredentials credentials,

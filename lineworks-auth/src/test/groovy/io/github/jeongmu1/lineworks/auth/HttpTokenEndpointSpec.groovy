@@ -100,6 +100,23 @@ class HttpTokenEndpointSpec extends Specification {
         Duration.ofSeconds(-1) | "negative"
     }
 
+    def "rejects a request timeout too large for milliseconds"() {
+        when:
+        create([requestTimeout: Duration.ofSeconds(Long.MAX_VALUE)])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "requestTimeout is too large"
+    }
+
+    def "accepts the largest request timeout in milliseconds"() {
+        when:
+        create([requestTimeout: Duration.ofMillis(Long.MAX_VALUE)])
+
+        then:
+        noExceptionThrown()
+    }
+
     def "rejects uri #uri"(String uri) {
         when:
         create([uri: URI.create(uri)])

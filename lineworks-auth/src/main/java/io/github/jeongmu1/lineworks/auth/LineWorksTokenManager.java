@@ -303,7 +303,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * <p>When no usable token is cached, other callers of {@link LineWorksTokenManager#getToken()} wait for the
          * renewing request, so a long timeout also delays them.
          *
-         * @param requestTimeout the request timeout; must be positive
+         * @param requestTimeout the request timeout; must be positive and at most {@link Long#MAX_VALUE} milliseconds
          * @return this builder
          */
         public Builder requestTimeout(final Duration requestTimeout) {
@@ -328,8 +328,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * @return a new token manager
          * @throws NullPointerException if a required value is {@code null}
          * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} is empty, a
-         *     margin or timeout is not positive, {@code margin} is not greater than {@code safetyMargin}, or
-         *     {@code tokenUri} is not an absolute http or https URI
+         *     margin or timeout is not positive, {@code requestTimeout} is longer than {@link Long#MAX_VALUE}
+         *     milliseconds, {@code margin} is not greater than {@code safetyMargin}, or {@code tokenUri} is not an
+         *     absolute http or https URI
          * @throws IllegalStateException if both {@link #connectTimeout(Duration)} and {@link #httpClient(HttpClient)}
          *     were called
          */
