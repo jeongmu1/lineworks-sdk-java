@@ -809,6 +809,42 @@ class LineWorksTokenManagerSpec extends Specification {
         8       | _
     }
 
+    def "shares a failed first issue that is not a LineWorksAuthException as it is among #threads callers"(
+            int threads) {
+        given: "a programming error, such as a signing failure, rather than a token request failure"
+        def failure = new IllegalStateException("Failed to sign JWT with RS256")
+        def issueCalls = new AtomicInteger()
+        LineWorksTokenManager manager
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    issueCalls.incrementAndGet()
+                    // Fail only once every other caller is queued on the lock, so they all wait for this request.
+                    awaitQueued(manager, threads - 1)
+                    throw failure
+                },
+                refresh: { String refreshToken, Set<String> requested -> throw new IllegalStateException("unexpected refresh") }
+        ] as TokenEndpoint
+        manager = create([endpoint: endpoint, clock: CLOCK])
+
+        when:
+        def outcomes = runTogether(threads, {}) {
+            try {
+                manager.getToken()
+            } catch (IllegalStateException e) {
+                e
+            }
+        }
+
+        then: "one request, and every caller gets the same instance, not a LineWorksAuthException copy"
+        issueCalls.get() == 1
+        outcomes.every { it.is(failure) }
+
+        where:
+        threads | _
+        2       | _
+        8       | _
+    }
+
     /** Waits until {@code count} threads are queued on the manager's lock, up to 5 seconds. */
     static void awaitQueued(LineWorksTokenManager manager, int count) {
         def deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
