@@ -9,7 +9,19 @@ final class Checks {
     private Checks() {}
 
     /**
-     * Requires a non-null, non-blank string.
+     * Returns whether a code point counts as whitespace in this package: Java whitespace, Unicode space separators
+     * (such as U+00A0 and U+3000) and the byte order mark U+FEFF. {@link String#strip()} and {@link String#isBlank()}
+     * miss the last two kinds, which arrive from files saved with a BOM or text copied from a web page.
+     *
+     * @param codePoint the code point to test
+     * @return {@code true} if it is whitespace
+     */
+    static boolean isSpace(int codePoint) {
+        return Character.isWhitespace(codePoint) || Character.isSpaceChar(codePoint) || codePoint == '\uFEFF';
+    }
+
+    /**
+     * Requires a non-null string that has a character other than whitespace, as defined by {@link #isSpace(int)}.
      *
      * @param value the value to check
      * @param name the argument name used in the exception message
@@ -19,8 +31,25 @@ final class Checks {
      */
     static String requireText(String value, String name) {
         Objects.requireNonNull(value, name + " must not be null");
-        if (value.isBlank()) {
+        if (value.codePoints().allMatch(Checks::isSpace)) {
             throw new IllegalArgumentException(name + " must not be blank");
+        }
+        return value;
+    }
+
+    /**
+     * Requires a non-blank string that neither starts nor ends with whitespace, as defined by {@link #isSpace(int)}.
+     *
+     * @param value the value to check
+     * @param name the argument name used in the exception message
+     * @return {@code value}
+     * @throws NullPointerException if {@code value} is {@code null}
+     * @throws IllegalArgumentException if {@code value} is blank or has leading or trailing whitespace
+     */
+    static String requireTrimmed(String value, String name) {
+        requireText(value, name);
+        if (isSpace(value.codePointAt(0)) || isSpace(value.codePointBefore(value.length()))) {
+            throw new IllegalArgumentException(name + " must not have leading or trailing whitespace");
         }
         return value;
     }
