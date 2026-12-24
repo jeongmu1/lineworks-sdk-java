@@ -521,6 +521,8 @@ class HttpTokenEndpointSpec extends Specification {
         e.status == 0
         e.message == "Token request timed out after PT0.2S"
         e.cause instanceof HttpTimeoutException
+        // The endpoint's own deadline fired, not the client's header timeout ("request timed out").
+        e.cause.message == "Response not complete within PT0.2S"
         Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(2)
     }
 
