@@ -1,8 +1,14 @@
 package io.github.jeongmu1.lineworks.auth
 
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
 import spock.lang.Specification
 import spock.util.time.MutableClock
 
+import java.net.InetSocketAddress
+import java.net.ProxySelector
+import java.net.http.HttpClient
+import java.nio.charset.StandardCharsets
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
@@ -66,7 +72,57 @@ class LineWorksTokenManagerSpec extends Specification {
         e.message == "$field must not be null"
 
         where:
-        field << ["credentials", "scopes", "margin", "safetyMargin", "tokenUri", "connectTimeout", "requestTimeout", "clock"]
+        field << ["credentials", "scopes", "margin", "safetyMargin", "tokenUri", "connectTimeout", "requestTimeout", "clock",
+                  "httpClient"]
+    }
+
+    def "rejects connectTimeout combined with httpClient"() {
+        when:
+        create([httpClient: HttpClient.newHttpClient(), connectTimeout: Duration.ofSeconds(3)])
+
+        then:
+        def e = thrown(IllegalStateException)
+        e.message == "connectTimeout cannot be combined with httpClient; set the connect timeout on the HttpClient"
+    }
+
+    def "accepts httpClient with the other HTTP settings"() {
+        when:
+        create([httpClient    : HttpClient.newHttpClient(),
+                tokenUri      : URI.create("https://example.com/token"),
+                requestTimeout: Duration.ofSeconds(3)])
+
+        then:
+        noExceptionThrown()
+    }
+
+    def "sends token requests through the given httpClient"() {
+        given: "a server that answers like the token endpoint"
+        def server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/token") { HttpExchange exchange ->
+            def body = '{"access_token":"at-1","refresh_token":"rt-1","scope":"bot","token_type":"Bearer","expires_in":"3600"}'
+                    .getBytes(StandardCharsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, body.length)
+            exchange.responseBody.withCloseable { it.write(body) }
+        }
+        server.start()
+
+        and: "a client that reaches it only as a proxy; the token URI host does not resolve"
+        def httpClient = HttpClient.newBuilder()
+                .proxy(ProxySelector.of(new InetSocketAddress("127.0.0.1", server.address.port)))
+                .build()
+        def manager = create([httpClient: httpClient,
+                              tokenUri  : URI.create("http://token.invalid/token"),
+                              clock     : CLOCK])
+
+        when:
+        def token = manager.getToken()
+
+        then:
+        token.accessToken() == "at-1"
+
+        cleanup:
+        server?.stop(0)
     }
 
     def "rejects non-positive #field (#description)"(String field, Duration value, String description) {
@@ -598,6 +654,7 @@ class LineWorksTokenManagerSpec extends Specification {
         if (overrides.containsKey('connectTimeout')) builder.connectTimeout(overrides.connectTimeout)
         if (overrides.containsKey('requestTimeout')) builder.requestTimeout(overrides.requestTimeout)
         if (overrides.containsKey('clock')) builder.clock(overrides.clock)
+        if (overrides.containsKey('httpClient')) builder.httpClient(overrides.httpClient)
         builder.build()
     }
 }

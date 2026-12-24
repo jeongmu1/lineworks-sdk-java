@@ -74,6 +74,28 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         return new HttpTokenEndpoint(httpClient, uri, credentials, requestTimeout, clock);
     }
 
+    /**
+     * Creates an endpoint that sends requests with the given HTTP client.
+     *
+     * @param credentials the app credentials; only the Client ID and Client Secret are used
+     * @param uri the token endpoint URI
+     * @param httpClient the HTTP client; its own connect timeout applies
+     * @param requestTimeout the maximum time to wait for a response
+     * @param clock the clock used to compute the token expiry
+     * @return a new endpoint
+     * @throws NullPointerException if any argument is {@code null}
+     * @throws IllegalArgumentException if {@code uri} is not an absolute http(s) URI or the timeout is not positive
+     */
+    static HttpTokenEndpoint withHttpClient(
+            ServiceAccountCredentials credentials,
+            URI uri,
+            HttpClient httpClient,
+            Duration requestTimeout,
+            Clock clock) {
+        requireHttpUri(uri, "tokenUri");
+        return new HttpTokenEndpoint(httpClient, uri, credentials, requestTimeout, clock);
+    }
+
     private static URI requireHttpUri(URI uri, String name) {
         Objects.requireNonNull(uri, name + " must not be null");
         String scheme = uri.getScheme();

@@ -2,6 +2,7 @@ package io.github.jeongmu1.lineworks.auth;
 
 import java.lang.System.Logger.Level;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
@@ -215,6 +216,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         private Duration safetyMargin = DEFAULT_SAFETY_MARGIN;
         private URI tokenUri = HttpTokenEndpoint.DEFAULT_URI;
         private Duration connectTimeout = HttpTokenEndpoint.DEFAULT_CONNECT_TIMEOUT;
+        // Track explicit calls: null is a value to reject in build(), not "unset".
+        private boolean connectTimeoutSet;
+        private HttpClient httpClient;
+        private boolean httpClientSet;
         private Duration requestTimeout = HttpTokenEndpoint.DEFAULT_REQUEST_TIMEOUT;
         private Clock clock = Clock.systemUTC();
 
@@ -262,11 +267,30 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         /**
          * Sets the maximum time to establish a connection to the token endpoint. Defaults to 5 seconds.
          *
+         * <p>Cannot be combined with {@link #httpClient(HttpClient)}; set the connect timeout on that client instead.
+         *
          * @param connectTimeout the connect timeout; must be positive
          * @return this builder
          */
         public Builder connectTimeout(final Duration connectTimeout) {
             this.connectTimeout = connectTimeout;
+            this.connectTimeoutSet = true;
+            return this;
+        }
+
+        /**
+         * Sets the HTTP client used for token requests. By default the manager creates its own.
+         *
+         * <p>Use it for a proxy, custom TLS settings or a client shared with the rest of the application. The client's
+         * own connect timeout applies, so {@link #connectTimeout(Duration)} cannot be combined with this method.
+         * {@link #requestTimeout(Duration)} still applies to each request. The manager does not close the client.
+         *
+         * @param httpClient the HTTP client
+         * @return this builder
+         */
+        public Builder httpClient(final HttpClient httpClient) {
+            this.httpClient = httpClient;
+            this.httpClientSet = true;
             return this;
         }
 
@@ -303,13 +327,25 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} is empty, a
          *     margin or timeout is not positive, {@code margin} is not greater than {@code safetyMargin}, or
          *     {@code tokenUri} is not an absolute http or https URI
+         * @throws IllegalStateException if both {@link #connectTimeout(Duration)} and {@link #httpClient(HttpClient)}
+         *     were called
          */
         public LineWorksTokenManager build() {
             JwtSigner jwtSigner = new JwtSigner(credentials, clock);
-            TokenEndpoint resolved = endpoint != null
-                    ? endpoint
-                    : HttpTokenEndpoint.create(credentials, tokenUri, connectTimeout, requestTimeout, clock);
+            TokenEndpoint resolved = endpoint != null ? endpoint : createEndpoint();
             return new LineWorksTokenManager(jwtSigner, resolved, scopes, margin, safetyMargin, clock);
+        }
+
+        private TokenEndpoint createEndpoint() {
+            if (!httpClientSet) {
+                return HttpTokenEndpoint.create(credentials, tokenUri, connectTimeout, requestTimeout, clock);
+            }
+            Objects.requireNonNull(httpClient, "httpClient must not be null");
+            if (connectTimeoutSet) {
+                throw new IllegalStateException(
+                        "connectTimeout cannot be combined with httpClient; set the connect timeout on the HttpClient");
+            }
+            return HttpTokenEndpoint.withHttpClient(credentials, tokenUri, httpClient, requestTimeout, clock);
         }
     }
 }
