@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -31,6 +32,9 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(10);
 
     private static final System.Logger LOGGER = System.getLogger(HttpTokenEndpoint.class.getName());
+
+    /** Form fields that carry a credential or a token and must never appear in an exception. */
+    private static final List<String> SECRET_FIELDS = List.of("client_secret", "assertion", "refresh_token");
 
     private final HttpClient httpClient;
     private final URI uri;
@@ -108,6 +112,13 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         if (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme)) {
             throw new IllegalArgumentException(name + " must be an absolute http or https URI");
         }
+        try {
+            // Run the HTTP client's own URI check now, so a URI it cannot send (such as http:token, which has no
+            // host) fails at configuration instead of on the first token request.
+            HttpRequest.newBuilder(uri);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(name + " must be an absolute http or https URI", e);
+        }
         return uri;
     }
 
@@ -142,7 +153,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     private IssuedToken exchange(Map<String, String> form, Set<String> requestedScopes) {
         HttpResponse<String> response = send(form);
         if (response.statusCode() / 100 != 2) {
-            throw toException(response);
+            throw toException(response, form);
         }
         return toIssuedToken(response, requestedScopes);
     }
@@ -250,7 +261,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     }
 
     /** Maps a non-2xx response. A body that is not a JSON object leaves error and description empty. */
-    private static LineWorksAuthException toException(HttpResponse<String> response) {
+    private static LineWorksAuthException toException(HttpResponse<String> response, Map<String, String> form) {
         Map<String, Object> json;
         try {
             json = Json.parseObject(response.body());
@@ -259,7 +270,23 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         }
         String error = json.get("error") instanceof String value ? value : null;
         String description = json.get("error_description") instanceof String value ? value : null;
-        return new LineWorksAuthException(response.statusCode(), error, description);
+        return new LineWorksAuthException(response.statusCode(), mask(error, form), mask(description, form));
+    }
+
+    /**
+     * Replaces every secret this request sent with {@code ***}: the server may repeat a rejected value in its error
+     * text, which would otherwise reach the exception message and the logs.
+     */
+    private static String mask(String text, Map<String, String> form) {
+        if (text == null) return null;
+        String masked = text;
+        for (String field : SECRET_FIELDS) {
+            String value = form.get(field);
+            if (value != null && !value.isEmpty()) {
+                masked = masked.replace(value, "***");
+            }
+        }
+        return masked;
     }
 
     /** A 2xx response that cannot be turned into a token. The body is never included because it may hold tokens. */

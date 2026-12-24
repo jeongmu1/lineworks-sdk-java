@@ -103,7 +103,7 @@ class HttpTokenEndpointSpec extends Specification {
         e.message == "uri must be an absolute http or https URI"
 
         where:
-        uri << ["/oauth2/v2.0/token", "ftp://example.com/token"]
+        uri << ["/oauth2/v2.0/token", "ftp://example.com/token", "http:token", "http:///token"]
     }
 
     def "accepts an https uri"() {
@@ -387,6 +387,28 @@ class HttpTokenEndpointSpec extends Specification {
         e.status == 502
         e.error == null
         e.message == "Token request failed with HTTP 502"
+    }
+
+    def "#call masks the sent #field when the error response echoes it"(String call, String field, String sent) {
+        given: "an error response that repeats the rejected value in both fields"
+        respond(400, '{"error":"bad ' + sent + '","error_description":"rejected ' + sent + '"}')
+
+        when:
+        call == "issue"
+                ? endpoint().issue("eyJ-assertion-value", SCOPES)
+                : endpoint().refresh("jp1-refresh-value", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.error == "bad ***"
+        e.message == "Token request failed with HTTP 400: bad *** (rejected ***)"
+
+        where:
+        call      | field           | sent
+        "issue"   | "client_secret" | "client-secret"
+        "issue"   | "assertion"     | "eyJ-assertion-value"
+        "refresh" | "client_secret" | "client-secret"
+        "refresh" | "refresh_token" | "jp1-refresh-value"
     }
 
     // Step 5: transport failures

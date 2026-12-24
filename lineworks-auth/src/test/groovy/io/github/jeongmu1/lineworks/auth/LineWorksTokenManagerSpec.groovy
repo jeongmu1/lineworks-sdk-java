@@ -154,7 +154,7 @@ class LineWorksTokenManagerSpec extends Specification {
         e.message == "tokenUri must be an absolute http or https URI"
 
         where:
-        uri << ["/oauth2/v2.0/token", "ftp://example.com/token"]
+        uri << ["/oauth2/v2.0/token", "ftp://example.com/token", "http:token", "http:///token"]
     }
 
     def "rejects empty scopes"() {
