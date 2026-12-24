@@ -95,11 +95,11 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     public void invalidate(AccessToken rejectedToken) {}
 
     private boolean isFresh(IssuedToken issued) {
-        return issued != null && !issued.token().isExpired(Clock.offset(clock, margin));
+        return issued != null && !issued.token().isExpired(clock.instant().plus(margin));
     }
 
     private boolean isUsable(IssuedToken issued) {
-        return issued != null && !issued.token().isExpired(Clock.offset(clock, safetyMargin));
+        return issued != null && !issued.token().isExpired(clock.instant().plus(safetyMargin));
     }
 
     // Called only while holding the lock.

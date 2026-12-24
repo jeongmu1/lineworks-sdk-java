@@ -1,9 +1,7 @@
 package io.github.jeongmu1.lineworks.auth
 
-import java.time.Clock
 import java.time.Duration
 import java.time.Instant
-import java.time.ZoneOffset
 import spock.lang.Specification
 
 class AccessTokenSpec extends Specification {
@@ -70,7 +68,7 @@ class AccessTokenSpec extends Specification {
 
     def "isExpired is #expired at #now"(Instant now, boolean expired) {
         expect:
-        token().isExpired(clockAt(now)) == expired
+        token().isExpired(now) == expired
 
         where:
         now                        || expired
@@ -82,12 +80,12 @@ class AccessTokenSpec extends Specification {
     def "with a 5-minute margin, #remaining before expiry counts as expired: #expiredWithMargin"(
             Duration remaining, boolean expiredWithMargin) {
         given:
-        def now = clockAt(EXPIRES_AT - remaining)
+        def now = EXPIRES_AT - remaining
         def margin = Duration.ofMinutes(5)
 
         expect:
         !token().isExpired(now)
-        token().isExpired(Clock.offset(now, margin)) == expiredWithMargin
+        token().isExpired(now + margin) == expiredWithMargin
 
         where:
         remaining             || expiredWithMargin
@@ -117,9 +115,5 @@ class AccessTokenSpec extends Specification {
 
     static AccessToken token() {
         new AccessToken(ACCESS_TOKEN, ["bot"] as Set, EXPIRES_AT)
-    }
-
-    static Clock clockAt(Instant instant) {
-        Clock.fixed(instant, ZoneOffset.UTC)
     }
 }

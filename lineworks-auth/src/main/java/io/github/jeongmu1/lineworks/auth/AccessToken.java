@@ -1,6 +1,5 @@
 package io.github.jeongmu1.lineworks.auth;
 
-import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Set;
@@ -35,16 +34,14 @@ public record AccessToken(String accessToken, Set<String> scopes, Instant expire
     }
 
     /**
-     * Returns whether the token has expired according to {@code clock}.
+     * Returns whether the token has expired at {@code now}.
      *
-     * <p>To treat a token as expired some time before its real expiry, pass a shifted clock such as
-     * {@code Clock.offset(clock, margin)}.
-     *
-     * @param clock the clock to read the current instant from
-     * @return {@code true} if the current instant is at or after {@link #expiresAt()}
+     * @param now the instant to check, usually {@code Instant.now()}
+     * @return {@code true} if {@code now} is at or after {@link #expiresAt()}
+     * @throws NullPointerException if {@code now} is {@code null}
      */
-    public boolean isExpired(Clock clock) {
-        return !clock.instant().isBefore(expiresAt);
+    public boolean isExpired(Instant now) {
+        return !now.isBefore(expiresAt);
     }
 
     /**
