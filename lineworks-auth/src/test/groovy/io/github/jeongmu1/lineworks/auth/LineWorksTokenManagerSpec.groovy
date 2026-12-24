@@ -413,6 +413,29 @@ class LineWorksTokenManagerSpec extends Specification {
         !warnings[0].message.contains("margin")
     }
 
+    def "warns once when the margin is not shorter than the token lifetime"() {
+        given: "a margin longer than the 1-hour tokens the endpoint issues"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, margin: Duration.ofHours(2)])
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        warnings.size() == 1
+        warnings[0].message.contains("margin")
+
+        when: "the next call, at the same time, finds the new token already inside the margin"
+        def token = manager.getToken()
+
+        then: "it renews again but does not warn again"
+        1 * endpoint.refresh("rt-1", _) >> issued("at-2", "rt-2", NOW + Duration.ofHours(1))
+        token.accessToken() == "at-2"
+        warnings.size() == 1
+    }
+
     def "refreshes with the kept refresh token after the current token is invalidated"() {
         given:
         def clock = new MutableClock(NOW)
@@ -569,6 +592,29 @@ class LineWorksTokenManagerSpec extends Specification {
         }
 
         then:
+        1 * endpoint.issue({ isJwt(it) }, ["bot"] as Set) >> reissued
+        token == reissued.token()
+    }
+
+    def "issues a new token with a signed JWT when the cached token has no refresh token"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def reissued = issued("at-2", null, NOW + Duration.ofMinutes(56) + Duration.ofHours(1))
+
+        when: "the first call issues a token without a refresh token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", null, NOW + Duration.ofHours(1))
+
+        when: "the token enters the margin"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        def token = manager.getToken()
+
+        then:
+        0 * endpoint.refresh(_, _)
         1 * endpoint.issue({ isJwt(it) }, ["bot"] as Set) >> reissued
         token == reissued.token()
     }
