@@ -17,8 +17,8 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <ol>
  *   <li>with the refresh token, keeping the previous refresh token when the response omits a new one;
- *   <li>with a new JWT if the refresh fails for any reason;
- *   <li>if both fail, the cached token is still returned while it is outside the
+ *   <li>with a new JWT if the refresh fails for any reason, or if there is no refresh token;
+ *   <li>if that fails too, the cached token is still returned while it is outside the
  *       {@linkplain Builder#safetyMargin(Duration) safety margin}; otherwise the failure is thrown.
  * </ol>
  *
@@ -188,8 +188,11 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     // Called only while holding the lock. Does not store the result; the caller does.
     private IssuedToken renew(final IssuedToken previous) {
-        if (previous == null || previous.refreshToken() == null) {
+        if (previous == null) {
             return endpoint.issue(jwtSigner.sign(), scopes);
+        }
+        if (previous.refreshToken() == null) {
+            return reissueOrKeep(previous, null);
         }
 
         try {
@@ -199,22 +202,32 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             return new IssuedToken(refreshed.token(), previous.refreshToken());
         } catch (LineWorksAuthException refreshingException) {
             LOGGER.log(Level.DEBUG, "Token refresh failed; issuing a new token with a JWT", refreshingException);
+            return reissueOrKeep(previous, refreshingException);
+        }
+    }
 
-            try {
-                return endpoint.issue(jwtSigner.sign(), scopes);
-            } catch (LineWorksAuthException issuingException) {
-                issuingException.addSuppressed(refreshingException);
-                // Recheck against the current clock: both failed requests may have used up the safety margin.
-                // The lock is held, so state still holds the token passed in as previous.
-                if (!isUsable(state)) throw issuingException;
+    /**
+     * Issues a new token with a JWT. If that fails, returns {@code previous} while it is usable and throws otherwise.
+     *
+     * @param refreshingException the failed refresh before this reissue, or {@code null} if none was tried
+     */
+    private IssuedToken reissueOrKeep(final IssuedToken previous, final LineWorksAuthException refreshingException) {
+        try {
+            return endpoint.issue(jwtSigner.sign(), scopes);
+        } catch (LineWorksAuthException issuingException) {
+            if (refreshingException != null) issuingException.addSuppressed(refreshingException);
+            // Recheck against the current clock: the failed requests may have used up the safety margin.
+            // The lock is held, so state still holds the token passed in as previous.
+            if (!isUsable(state)) throw issuingException;
 
-                LOGGER.log(
-                        Level.WARNING,
-                        () -> "Token refresh and reissue both failed; returning the cached token that expires at "
-                                + previous.token().expiresAt(),
-                        issuingException);
-                return previous;
-            }
+            String failed =
+                    refreshingException != null ? "Token refresh and reissue both failed" : "Token reissue failed";
+            LOGGER.log(
+                    Level.WARNING,
+                    () -> failed + "; returning the cached token that expires at "
+                            + previous.token().expiresAt(),
+                    issuingException);
+            return previous;
         }
     }
 

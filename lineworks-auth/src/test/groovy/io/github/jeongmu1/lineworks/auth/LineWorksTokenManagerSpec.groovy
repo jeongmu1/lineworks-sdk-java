@@ -619,6 +619,60 @@ class LineWorksTokenManagerSpec extends Specification {
         token == reissued.token()
     }
 
+    def "returns the cached token without a refresh token when the reissue fails while it is usable"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", null, NOW + Duration.ofHours(1))
+        def issueFailure = new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+
+        when: "the first call issues a token without a refresh token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, the reissue fails"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        def token = manager.getToken()
+
+        then:
+        0 * endpoint.refresh(_, _)
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        noExceptionThrown()
+        token == first.token()
+        warnings.size() == 1
+        warnings[0].message.startsWith("Token reissue failed; returning the cached token")
+        warnings[0].thrown.is(issueFailure)
+        warnings[0].thrown.suppressed.length == 0
+    }
+
+    def "throws without a refresh token when the reissue fails and the cached token is within the safety margin"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def issueFailure = new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+
+        when: "the first call issues a token without a refresh token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", null, NOW + Duration.ofHours(1))
+
+        when: "inside the safety margin, the reissue fails"
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        manager.getToken()
+
+        then:
+        0 * endpoint.refresh(_, _)
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        def e = thrown(LineWorksAuthException)
+        e.is(issueFailure)
+        warnings.empty
+    }
+
     def "issues only once when #threads threads ask for the first token at the same time"(int threads) {
         given:
         def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
