@@ -489,6 +489,40 @@ class LineWorksTokenManagerSpec extends Specification {
         0 * endpoint._
     }
 
+    def "keeps the narrower granted scopes when the refresh response omits scope"() {
+        given: "a server that grants only bot, and answers a refresh without scope"
+        def server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/token") { HttpExchange exchange ->
+            def request = new String(exchange.requestBody.readAllBytes(), StandardCharsets.UTF_8)
+            def body = (request.contains("grant_type=refresh_token")
+                    ? '{"access_token":"at-2","token_type":"Bearer","expires_in":"3600"}'
+                    : '{"access_token":"at-1","refresh_token":"rt-1","scope":"bot","token_type":"Bearer","expires_in":"3600"}')
+                    .getBytes(StandardCharsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, body.length)
+            exchange.responseBody.withCloseable { it.write(body) }
+        }
+        server.start()
+
+        and: "a manager configured for two scopes"
+        def clock = new MutableClock(NOW)
+        def manager = create([tokenUri: URI.create("http://127.0.0.1:${server.address.port}/token"),
+                              clock   : clock,
+                              scopes  : ["bot", "user.read"] as Set])
+
+        when: "the first token is issued, then refreshed once it comes within the margin"
+        manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(55)
+        def token = manager.getToken()
+
+        then: "the refreshed token keeps the scope that was granted, not the configured ones"
+        token.accessToken() == "at-2"
+        token.scopes() == ["bot"] as Set
+
+        cleanup:
+        server?.stop(0)
+    }
+
     def "refreshes with the kept refresh token after the current token is invalidated"() {
         given:
         def clock = new MutableClock(NOW)

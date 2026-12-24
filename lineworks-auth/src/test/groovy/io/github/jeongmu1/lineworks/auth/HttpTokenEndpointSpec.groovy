@@ -327,7 +327,7 @@ class HttpTokenEndpointSpec extends Specification {
         '3600'    | "number"
     }
 
-    def "counts the expiry from when the request is sent, not from when the response arrives"() {
+    def "#call counts the expiry from when the request is sent, not from when the response arrives"(String call) {
         given: "a clock that moves 5 seconds forward while the server handles the request"
         def now = new AtomicReference<Instant>(NOW)
         def clock = new Clock() {
@@ -338,11 +338,14 @@ class HttpTokenEndpointSpec extends Specification {
         respond(200, OK_BODY, Duration.ZERO) { now.set(NOW.plusSeconds(5)) }
 
         when:
-        def issued = create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock)
-                .issue("jwt", ["bot"] as Set)
+        def issued = exchange(
+                create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock), call, SCOPES)
 
         then:
         issued.token().expiresAt() == NOW.plusSeconds(3600)
+
+        where:
+        call << ["issue", "refresh"]
     }
 
     def "refresh token is null when the response #description"(String refreshToken, String description) {
