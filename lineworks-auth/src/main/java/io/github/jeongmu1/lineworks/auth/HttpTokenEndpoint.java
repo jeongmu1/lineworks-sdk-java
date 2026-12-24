@@ -14,7 +14,6 @@ import java.time.Clock;
 import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
@@ -24,7 +23,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -208,7 +206,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         if (response.statusCode() / 100 != 2) {
             throw toException(response, form);
         }
-        return toIssuedToken(response, form, expectedScopes, expectedBasis, requestedAt);
+        return toIssuedToken(response, expectedScopes, expectedBasis, requestedAt);
     }
 
     private HttpResponse<String> send(Map<String, String> form) {
@@ -264,11 +262,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     }
 
     private IssuedToken toIssuedToken(
-            HttpResponse<String> response,
-            Map<String, String> form,
-            Set<String> expectedScopes,
-            String expectedBasis,
-            Instant requestedAt) {
+            HttpResponse<String> response, Set<String> expectedScopes, String expectedBasis, Instant requestedAt) {
         if (response.body() == null) {
             throw malformed(response, "body exceeds " + MAX_RESPONSE_BYTES + " bytes");
         }
@@ -285,16 +279,9 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         // A blank refresh_token is treated like an absent one: the caller keeps its current refresh token.
         String refreshToken = json.get("refresh_token") instanceof String value && !value.isBlank() ? value : null;
         // A blank scope is treated like an absent one: the token keeps the expected scopes.
-        Set<String> scopes;
-        if (json.get("scope") instanceof String value && !value.isBlank()) {
-            // The response is untrusted: mask anything in it that matches a secret before it reaches the log.
-            List<String> secrets = new ArrayList<>(secretsOf(form));
-            secrets.add(accessToken);
-            secrets.add(refreshToken);
-            scopes = grantedScopes(splitScopes(value), expectedScopes, expectedBasis, secrets);
-        } else {
-            scopes = expectedScopes;
-        }
+        Set<String> scopes = json.get("scope") instanceof String value && !value.isBlank()
+                ? grantedScopes(splitScopes(value), expectedScopes, expectedBasis)
+                : expectedScopes;
         Instant expiresAt;
         try {
             expiresAt = requestedAt.plusSeconds(expiresIn);
@@ -327,19 +314,17 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     }
 
     /**
-     * Trusts the server's scopes, but warns when they differ from the expected ones. The warning masks
-     * {@code secrets} in both sets: the server may repeat a secret as a scope, and earlier granted scopes come from
-     * the server too.
+     * Trusts the server's scopes, but warns when they differ from the expected ones. The warning gives only the
+     * counts: scope values come from the server, earlier ones included, and may repeat a secret or a token.
      */
-    private static Set<String> grantedScopes(
-            Set<String> granted, Set<String> expected, String expectedBasis, Collection<String> secrets) {
+    private static Set<String> grantedScopes(Set<String> granted, Set<String> expected, String expectedBasis) {
         if (!granted.equals(expected)) {
             LOGGER.log(
                     System.Logger.Level.WARNING,
-                    "Granted scopes {0} differ from {1} scopes {2}",
-                    mask(new TreeSet<>(granted).toString(), secrets),
+                    "Granted scopes differ from {0} scopes ({1} granted, {2} {0})",
                     expectedBasis,
-                    mask(new TreeSet<>(expected).toString(), secrets));
+                    granted.size(),
+                    expected.size());
         }
         return granted;
     }

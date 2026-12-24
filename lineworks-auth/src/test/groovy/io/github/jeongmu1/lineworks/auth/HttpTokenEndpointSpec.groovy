@@ -436,7 +436,7 @@ class HttpTokenEndpointSpec extends Specification {
 
         then:
         issued.token().scopes() == ["bot", "user.read"] as Set
-        warnings == ["Granted scopes [bot, user.read] differ from " + basis + " scopes [bot]"]
+        warnings == ["Granted scopes differ from " + basis + " scopes (2 granted, 1 " + basis + ")"]
 
         where:
         call      | basis
@@ -444,25 +444,26 @@ class HttpTokenEndpointSpec extends Specification {
         "refresh" | "previously granted"
     }
 
-    def "#call masks secrets that the response repeats as scopes in the warning"(String call) {
-        given: "a response that repeats the client secret, the sent value and its own tokens as scopes"
-        respond(200, '{"access_token":"at-secret","refresh_token":"rt-secret","expires_in":"3600",'
-                + '"scope":"bot client-secret ' + sent + ' at-secret rt-secret"}')
+    def "never logs scope values, even a token an earlier response repeated as a scope"() {
+        given: "a first response that repeats its own access token as a scope"
+        respond(200, '{"access_token":"at-1-secret","refresh_token":"rt-1","expires_in":"3600",'
+                + '"scope":"bot at-1-secret client-secret"}')
+        def first = endpoint().issue("jwt", ["bot"] as Set)
+        server.stop(0)
+
+        and: "a refresh, with the scopes the first token was granted, that grants different scopes"
+        respond(200, '{"access_token":"at-2","expires_in":"3600","scope":"bot user.read"}')
 
         when:
-        def issued = exchange(endpoint(), call, ["bot"] as Set)
+        endpoint().refresh("rt-1", first.token().scopes())
 
         then: "the token keeps the scopes as granted"
-        issued.token().scopes() == ["bot", "client-secret", sent, "at-secret", "rt-secret"] as Set
+        first.token().scopes() == ["bot", "at-1-secret", "client-secret"] as Set
 
-        and: "the warning shows none of them"
-        warnings.size() == 1
-        warnings[0] == "Granted scopes [***, bot, ***, ***, ***] differ from " + basis + " scopes [bot]"
-
-        where:
-        call      | sent  | basis
-        "issue"   | "jwt" | "requested"
-        "refresh" | "rt"  | "previously granted"
+        and: "both warnings give counts only"
+        warnings == ["Granted scopes differ from requested scopes (3 granted, 1 requested)",
+                     "Granted scopes differ from previously granted scopes (2 granted, 3 previously granted)"]
+        warnings.every { !it.contains("secret") }
     }
 
     def "#call does not warn when the granted scopes match in a different order"(String call) {
