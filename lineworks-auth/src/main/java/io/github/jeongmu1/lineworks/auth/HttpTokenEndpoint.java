@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 final class HttpTokenEndpoint implements TokenEndpoint {
@@ -22,6 +23,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     static final URI DEFAULT_URI = URI.create("https://auth.worksmobile.com/oauth2/v2.0/token");
     static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(5);
     static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(10);
+
+    private static final System.Logger LOGGER = System.getLogger(HttpTokenEndpoint.class.getName());
 
     private final HttpClient httpClient;
     private final URI uri;
@@ -92,11 +95,12 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     }
 
     @Override
-    public IssuedToken refresh(String refreshToken) {
+    public IssuedToken refresh(String refreshToken, Set<String> scopes) {
         Checks.requireText(refreshToken, "refreshToken");
+        Objects.requireNonNull(scopes, "scopes must not be null");
         Map<String, String> form = form("refresh_token");
         form.put("refresh_token", refreshToken);
-        return exchange(form, Set.of());
+        return exchange(form, scopes);
     }
 
     /** Starts a form with the fields every grant shares. */
@@ -108,12 +112,12 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         return form;
     }
 
-    private IssuedToken exchange(Map<String, String> form, Set<String> fallbackScopes) {
+    private IssuedToken exchange(Map<String, String> form, Set<String> requestedScopes) {
         HttpResponse<String> response = send(form);
         if (response.statusCode() / 100 != 2) {
             throw toException(response);
         }
-        return toIssuedToken(response, fallbackScopes);
+        return toIssuedToken(response, requestedScopes);
     }
 
     private HttpResponse<String> send(Map<String, String> form) {
@@ -134,7 +138,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         }
     }
 
-    private IssuedToken toIssuedToken(HttpResponse<String> response, Set<String> fallbackScopes) {
+    private IssuedToken toIssuedToken(HttpResponse<String> response, Set<String> requestedScopes) {
         Map<String, Object> json;
         try {
             json = JsonParser.parseObject(response.body());
@@ -146,7 +150,9 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         }
         long expiresIn = expiresIn(response, json.get("expires_in"));
         String refreshToken = json.get("refresh_token") instanceof String value ? value : null;
-        Set<String> scopes = json.get("scope") instanceof String value ? splitScopes(value) : fallbackScopes;
+        Set<String> scopes = json.get("scope") instanceof String value
+                ? grantedScopes(splitScopes(value), requestedScopes)
+                : requestedScopes;
         AccessToken token = new AccessToken(accessToken, scopes, clock.instant().plusSeconds(expiresIn));
         return new IssuedToken(token, refreshToken);
     }
@@ -164,6 +170,18 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             // reported below
         }
         throw malformed(response, "invalid expires_in");
+    }
+
+    /** Trusts the server's scopes, but warns when they differ from what was requested. */
+    private static Set<String> grantedScopes(Set<String> granted, Set<String> requested) {
+        if (!granted.equals(requested)) {
+            LOGGER.log(
+                    System.Logger.Level.WARNING,
+                    "Granted scopes {0} differ from requested scopes {1}",
+                    new TreeSet<>(granted),
+                    new TreeSet<>(requested));
+        }
+        return granted;
     }
 
     private static Set<String> splitScopes(String scope) {

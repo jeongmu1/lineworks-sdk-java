@@ -9,6 +9,11 @@ import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.logging.Handler
+import java.util.logging.Level
+import java.util.logging.LogRecord
+import java.util.logging.Logger
+import java.util.logging.SimpleFormatter
 import spock.lang.Specification
 
 class HttpTokenEndpointSpec extends Specification {
@@ -16,6 +21,8 @@ class HttpTokenEndpointSpec extends Specification {
     static final Instant NOW = Instant.parse("2026-12-18T00:00:00Z")
     static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC)
     static final URI TOKEN_URI = URI.create("http://127.0.0.1:1/token")
+    static final Set<String> SCOPES = ["bot"] as Set
+    static final Logger JUL_LOGGER = Logger.getLogger(HttpTokenEndpoint.name)
     static final Map DEFAULTS = [
             httpClient    : HttpClient.newHttpClient(),
             uri           : TOKEN_URI,
@@ -32,8 +39,26 @@ class HttpTokenEndpointSpec extends Specification {
 
     HttpServer server
     Map<String, String> received = [:]
+    List<String> warnings = []
+    Handler warningHandler = new Handler() {
+        @Override
+        void publish(LogRecord record) {
+            if (record.level == Level.WARNING) warnings << new SimpleFormatter().formatMessage(record)
+        }
+
+        @Override
+        void flush() {}
+
+        @Override
+        void close() {}
+    }
+
+    def setup() {
+        JUL_LOGGER.addHandler(warningHandler)
+    }
 
     def cleanup() {
+        JUL_LOGGER.removeHandler(warningHandler)
         server?.stop(0)
     }
 
@@ -112,7 +137,7 @@ class HttpTokenEndpointSpec extends Specification {
 
         when:
         def issued = HttpTokenEndpoint.create(
-                TestKeys.credentials(), uri, Duration.ofSeconds(5), Duration.ofSeconds(5), CLOCK).refresh("rt")
+                TestKeys.credentials(), uri, Duration.ofSeconds(5), Duration.ofSeconds(5), CLOCK).refresh("rt", SCOPES)
 
         then:
         form(received.body).client_id == "client-id"
@@ -176,7 +201,7 @@ class HttpTokenEndpointSpec extends Specification {
         respond(200, OK_BODY)
 
         when:
-        endpoint().refresh("old-refresh-token")
+        endpoint().refresh("old-refresh-token", SCOPES)
 
         then:
         received.method == "POST"
@@ -193,7 +218,7 @@ class HttpTokenEndpointSpec extends Specification {
         respond(200, OK_BODY)
 
         when:
-        endpoint().refresh("rt")
+        endpoint().refresh("rt", SCOPES)
 
         then:
         received.contentType == "application/x-www-form-urlencoded"
@@ -232,7 +257,7 @@ class HttpTokenEndpointSpec extends Specification {
         respond(200, '{"access_token":"at","expires_in":' + expiresIn + '}')
 
         expect:
-        endpoint().refresh("rt").token().expiresAt() == NOW.plusSeconds(3600)
+        endpoint().refresh("rt", SCOPES).token().expiresAt() == NOW.plusSeconds(3600)
 
         where:
         expiresIn | description
@@ -245,7 +270,7 @@ class HttpTokenEndpointSpec extends Specification {
         respond(200, '{"access_token":"at","scope":"bot","expires_in":"3600"}')
 
         expect:
-        endpoint().refresh("rt").refreshToken() == null
+        endpoint().refresh("rt", SCOPES).refreshToken() == null
     }
 
     def "splits a space-separated scope"() {
@@ -253,24 +278,64 @@ class HttpTokenEndpointSpec extends Specification {
         respond(200, '{"access_token":"at","scope":"bot  bot.read","expires_in":"3600"}')
 
         expect:
-        endpoint().refresh("rt").token().scopes() == ["bot", "bot.read"] as Set
+        endpoint().refresh("rt", SCOPES).token().scopes() == ["bot", "bot.read"] as Set
     }
 
-    def "falls back to #description when the response omits scope"(String call, Set expected, String description) {
+    def "#call uses the requested scopes without a warning when the response omits scope"(String call) {
         given:
         respond(200, '{"access_token":"at","expires_in":"3600"}')
-        def endpoint = endpoint()
+        def requested = ["bot", "user.read"] as Set
 
         when:
-        def issued = call == "issue" ? endpoint.issue("jwt", ["bot", "user.read"] as Set) : endpoint.refresh("rt")
+        def issued = exchange(endpoint(), call, requested)
 
         then:
-        issued.token().scopes() == expected
+        issued.token().scopes() == requested
+        warnings.isEmpty()
 
         where:
-        call      | expected                    | description
-        "issue"   | ["bot", "user.read"] as Set | "requested scopes on issue"
-        "refresh" | [] as Set                   | "no scopes on refresh"
+        call << ["issue", "refresh"]
+    }
+
+    def "#call keeps the granted scopes and warns when they differ from the requested ones"(String call) {
+        given:
+        respond(200, '{"access_token":"at","expires_in":"3600","scope":"bot user.read"}')
+
+        when:
+        def issued = exchange(endpoint(), call, ["bot"] as Set)
+
+        then:
+        issued.token().scopes() == ["bot", "user.read"] as Set
+        warnings == ["Granted scopes [bot, user.read] differ from requested scopes [bot]"]
+
+        where:
+        call << ["issue", "refresh"]
+    }
+
+    def "#call does not warn when the granted scopes match in a different order"(String call) {
+        given:
+        respond(200, '{"access_token":"at","expires_in":"3600","scope":"user.read bot"}')
+
+        when:
+        exchange(endpoint(), call, ["bot", "user.read"] as LinkedHashSet)
+
+        then:
+        warnings.isEmpty()
+
+        where:
+        call << ["issue", "refresh"]
+    }
+
+    def "#call rejects null scopes"(String call) {
+        when:
+        exchange(create(), call, null)
+
+        then:
+        def e = thrown(NullPointerException)
+        e.message == "scopes must not be null"
+
+        where:
+        call << ["issue", "refresh"]
     }
 
     def "rejects a 2xx response that is #description"(String body, String reason, String description) {
@@ -278,7 +343,7 @@ class HttpTokenEndpointSpec extends Specification {
         respond(200, body)
 
         when:
-        endpoint().refresh("rt")
+        endpoint().refresh("rt", SCOPES)
 
         then:
         def e = thrown(LineWorksAuthException)
@@ -319,7 +384,7 @@ class HttpTokenEndpointSpec extends Specification {
         respond(502, "<html>Bad Gateway</html>")
 
         when:
-        endpoint().refresh("rt")
+        endpoint().refresh("rt", SCOPES)
 
         then:
         def e = thrown(LineWorksAuthException)
@@ -332,7 +397,7 @@ class HttpTokenEndpointSpec extends Specification {
 
     def "wraps a refused connection"() {
         when:
-        create().refresh("rt")
+        create().refresh("rt", SCOPES)
 
         then:
         def e = thrown(LineWorksAuthException)
@@ -347,7 +412,7 @@ class HttpTokenEndpointSpec extends Specification {
         respond(200, OK_BODY, Duration.ofSeconds(1))
 
         when:
-        endpoint(Duration.ofMillis(200)).refresh("rt")
+        endpoint(Duration.ofMillis(200)).refresh("rt", SCOPES)
 
         then:
         def e = thrown(LineWorksAuthException)
@@ -363,7 +428,7 @@ class HttpTokenEndpointSpec extends Specification {
 
         when:
         Thread.currentThread().interrupt()
-        endpoint.refresh("rt")
+        endpoint.refresh("rt", SCOPES)
 
         then:
         def e = thrown(LineWorksAuthException)
@@ -373,6 +438,11 @@ class HttpTokenEndpointSpec extends Specification {
     }
 
     // Helpers
+
+    /** Calls {@code issue} or {@code refresh} with the given scopes. */
+    static IssuedToken exchange(HttpTokenEndpoint endpoint, String call, Set<String> scopes) {
+        call == "issue" ? endpoint.issue("jwt", scopes) : endpoint.refresh("rt", scopes)
+    }
 
     /** Creates an endpoint from {@link #DEFAULTS}, replacing the given arguments. */
     static HttpTokenEndpoint create(Map overrides = [:]) {
