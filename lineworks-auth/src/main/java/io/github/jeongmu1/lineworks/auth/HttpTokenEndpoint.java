@@ -14,7 +14,6 @@ import java.time.Clock;
 import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -174,7 +173,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         Objects.requireNonNull(scopes, "scopes must not be null");
         Map<String, String> form = form("urn:ietf:params:oauth:grant-type:jwt-bearer");
         form.put("assertion", assertion);
-        form.put("scope", String.join(" ", scopes));
+        // Sorted, so the request body does not change between runs; Set.copyOf has no stable order.
+        form.put("scope", scopes.stream().sorted().collect(Collectors.joining(" ")));
         return exchange(form, scopes, "requested");
     }
 
@@ -331,9 +331,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     }
 
     private static Set<String> splitScopes(String scope) {
-        return Arrays.stream(scope.trim().split("\\s+"))
-                .filter(s -> !s.isEmpty())
-                .collect(Collectors.toUnmodifiableSet());
+        return Checks.splitOnSpace(scope).collect(Collectors.toUnmodifiableSet());
     }
 
     /**

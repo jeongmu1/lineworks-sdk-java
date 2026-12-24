@@ -469,6 +469,35 @@ class HttpTokenEndpointSpec extends Specification {
         '123'        | "sends a non-string"
     }
 
+    def "issue sends the scopes in sorted order"() {
+        given:
+        respond(200, OK_BODY)
+
+        when:
+        endpoint().issue("jwt", ["user", "bot", "bot.read"] as LinkedHashSet)
+
+        then:
+        form(received.body).scope == "bot bot.read user"
+    }
+
+    def "splits a granted scope on any whitespace (#description)"(String scope, String description) {
+        given:
+        respond(200, OK_BODY.replace('"scope":"bot"', '"scope":"' + scope + '"'))
+
+        when:
+        def issued = endpoint().issue("jwt", ["bot", "user"] as Set)
+
+        then:
+        issued.token().scopes() == ["bot", "user"] as Set
+        warnings.empty
+
+        where:
+        scope                | description
+        "bot\\u3000user"     | "ideographic space"
+        "bot\\u00A0user"     | "no-break space"
+        " bot\\t\\tuser\\n" | "tabs and a newline"
+    }
+
     def "splits a space-separated scope"() {
         given:
         respond(200, '{"access_token":"at","scope":"bot  bot.read","expires_in":"3600"}')

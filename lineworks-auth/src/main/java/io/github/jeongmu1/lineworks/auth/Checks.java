@@ -1,9 +1,16 @@
 package io.github.jeongmu1.lineworks.auth;
 
 import java.time.Duration;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Stream;
 
-/** Argument checks shared within this package. Messages name the argument but never include its value. */
+/**
+ * Argument checks shared within this package. Messages name the argument and never include a credential or a token;
+ * only a scope, which is not secret, is quoted.
+ */
 final class Checks {
 
     private Checks() {}
@@ -52,6 +59,68 @@ final class Checks {
             throw new IllegalArgumentException(name + " must not have leading or trailing whitespace");
         }
         return value;
+    }
+
+    /**
+     * Splits text on whitespace, as defined by {@link #isSpace(int)}, dropping empty parts.
+     *
+     * @param text the text to split
+     * @return the parts, in order
+     */
+    static Stream<String> splitOnSpace(String text) {
+        Stream.Builder<String> parts = Stream.builder();
+        StringBuilder part = new StringBuilder();
+        text.codePoints().forEach(codePoint -> {
+            if (!isSpace(codePoint)) {
+                part.appendCodePoint(codePoint);
+            } else if (!part.isEmpty()) {
+                parts.add(part.toString());
+                part.setLength(0);
+            }
+        });
+        if (!part.isEmpty()) parts.add(part.toString());
+        return parts.build();
+    }
+
+    /**
+     * Normalizes configured scopes: splits each element on whitespace, as defined by {@link #isSpace(int)}, and
+     * removes empty parts and duplicates. {@code "bot user"} becomes {@code bot} and {@code user}.
+     *
+     * @param scopes the configured scopes
+     * @return an immutable set of the scopes
+     * @throws NullPointerException if {@code scopes} or an element is {@code null}
+     * @throws IllegalArgumentException if a scope contains a control character, or no scope is left
+     */
+    static Set<String> normalizeScopes(Collection<String> scopes) {
+        Objects.requireNonNull(scopes, "scopes must not be null");
+        Set<String> normalized = new HashSet<>();
+        for (String scope : scopes) {
+            Objects.requireNonNull(scope, "scopes must not contain null");
+            splitOnSpace(scope).forEach(part -> {
+                if (part.codePoints().anyMatch(Character::isISOControl)) {
+                    throw new IllegalArgumentException(
+                            "scopes must not contain control characters: \"" + escapeControls(part) + "\"");
+                }
+                normalized.add(part);
+            });
+        }
+        if (normalized.isEmpty()) {
+            throw new IllegalArgumentException("scopes must not be empty");
+        }
+        return Set.copyOf(normalized);
+    }
+
+    /** Writes each control character as a Java Unicode escape, so a message stays on one readable line. */
+    private static String escapeControls(String text) {
+        StringBuilder escaped = new StringBuilder();
+        text.codePoints().forEach(codePoint -> {
+            if (Character.isISOControl(codePoint)) {
+                escaped.append(String.format("\\u%04X", codePoint));
+            } else {
+                escaped.appendCodePoint(codePoint);
+            }
+        });
+        return escaped.toString();
     }
 
     /**

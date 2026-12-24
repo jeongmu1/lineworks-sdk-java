@@ -198,6 +198,62 @@ class LineWorksTokenManagerSpec extends Specification {
         e.message == "scopes must not be empty"
     }
 
+    def "rejects scopes that are only whitespace (#scopes.inspect())"(Set<String> scopes) {
+        when:
+        create([scopes: scopes])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "scopes must not be empty"
+
+        where:
+        scopes << [[""] as Set, ["", " ", "\n"] as Set, ["\u3000\uFEFF"] as Set]
+    }
+
+    def "rejects scopes containing null"() {
+        when:
+        create([scopes: ["bot", null] as Set])
+
+        then:
+        def e = thrown(NullPointerException)
+        e.message == "scopes must not contain null"
+    }
+
+    def "rejects a scope with a control character (#description)"(String scope, String shown, String description) {
+        when:
+        create([scopes: ["bot", scope] as Set])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "scopes must not contain control characters: \"$shown\""
+
+        where:
+        scope          | shown               | description
+        "bot\u0000"    | "bot\\u0000"       | "NUL"
+        "user\u007Fx"  | "user\\u007Fx"     | "DEL"
+        "\u0085bot.read" | "\\u0085bot.read" | "C1 control"
+    }
+
+    def "splits, trims and dedupes configured scopes #scopes.inspect()"(Set<String> scopes, Set<String> sent) {
+        given:
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, scopes: scopes])
+
+        when:
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, sent) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        where:
+        scopes                                  | sent
+        ["bot user"] as Set                     | ["bot", "user"] as Set
+        ["bot\n", "bot"] as Set                 | ["bot"] as Set
+        ["bot\u3000user\u00A0bot.read"] as Set  | ["bot", "user", "bot.read"] as Set
+        ["", "bot"] as Set                      | ["bot"] as Set
+        [" bot.read ", "\uFEFFbot"] as Set      | ["bot", "bot.read"] as Set
+    }
+
     def "rejects safetyMargin not less than margin (#description)"(Duration margin, Duration safetyMargin, String description) {
         when:
         create([margin: margin, safetyMargin: safetyMargin])
