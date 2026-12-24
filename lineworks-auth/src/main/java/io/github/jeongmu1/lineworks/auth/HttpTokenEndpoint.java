@@ -90,8 +90,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
      * @throws IllegalArgumentException if {@code uri} is not an absolute https URI or an http URI to a loopback
-     *     host, a timeout is not positive, or
-     *     {@code requestTimeout} is longer than {@link Long#MAX_VALUE} milliseconds
+     *     host, a timeout is not positive, or {@code requestTimeout} is longer than {@link Long#MAX_VALUE}
+     *     milliseconds
      */
     static HttpTokenEndpoint create(
             ServiceAccountCredentials credentials,
@@ -117,8 +117,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
      * @throws IllegalArgumentException if {@code uri} is not an absolute https URI or an http URI to a loopback
-     *     host, the timeout is not positive or
-     *     is longer than {@link Long#MAX_VALUE} milliseconds, or {@code httpClient} follows redirects
+     *     host, the timeout is not positive or is longer than {@link Long#MAX_VALUE} milliseconds, or
+     *     {@code httpClient} follows redirects
      */
     static HttpTokenEndpoint withHttpClient(
             ServiceAccountCredentials credentials,
