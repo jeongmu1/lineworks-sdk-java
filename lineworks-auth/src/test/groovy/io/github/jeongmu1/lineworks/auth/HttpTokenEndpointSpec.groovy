@@ -661,17 +661,19 @@ class HttpTokenEndpointSpec extends Specification {
 
     def "stops reading a chunked body once it passes the limit and keeps the status #status"(
             int status, String message) {
-        given: "a body without Content-Length, so only the limit while reading can stop it"
-        respondChunked(status, "x" * (HttpTokenEndpoint.MAX_RESPONSE_BYTES + 1))
+        given: "a body without Content-Length that passes the limit, then stalls without ending"
+        respondChunkedAndStall(status, HttpTokenEndpoint.MAX_RESPONSE_BYTES + 1)
 
         when:
-        endpoint().refresh("rt", SCOPES)
+        long started = System.nanoTime()
+        endpoint(Duration.ofSeconds(5)).refresh("rt", SCOPES)
 
-        then:
+        then: "it stops at the limit instead of waiting for the body to end until the timeout"
         def e = thrown(LineWorksAuthException)
         e.status == status
         e.error == null
         e.message == message
+        Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(2)
 
         where:
         status | message
@@ -834,22 +836,25 @@ class HttpTokenEndpointSpec extends Specification {
         server.start()
     }
 
-    /** Starts a server that sends {@code body} chunked, without Content-Length, in 8 KiB writes. */
-    void respondChunked(int status, String body) {
+    /**
+     * Starts a server that sends {@code length} bytes chunked, without Content-Length, in 8 KiB writes, then stalls
+     * without ending the body until the spec ends.
+     */
+    void respondChunkedAndStall(int status, int length) {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/token") { HttpExchange exchange ->
             exchange.requestBody.readAllBytes()
             exchange.responseHeaders.add("Content-Type", "application/json")
             // A length of 0 makes HttpServer send the body chunked.
             exchange.sendResponseHeaders(status, 0)
-            def bytes = body.getBytes(StandardCharsets.UTF_8)
+            def chunk = ("x" * 8192).getBytes(StandardCharsets.UTF_8)
             try {
-                exchange.responseBody.withCloseable { out ->
-                    for (int i = 0; i < bytes.length; i += 8192) {
-                        out.write(bytes, i, Math.min(8192, bytes.length - i))
-                        out.flush()
-                    }
+                for (int sent = 0; sent < length; sent += chunk.length) {
+                    exchange.responseBody.write(chunk, 0, Math.min(chunk.length, length - sent))
+                    exchange.responseBody.flush()
                 }
+                stalled.await(5, TimeUnit.SECONDS)
+                exchange.close()
             } catch (IOException ignored) {
                 // The client may close the connection once it passes the limit.
             }
