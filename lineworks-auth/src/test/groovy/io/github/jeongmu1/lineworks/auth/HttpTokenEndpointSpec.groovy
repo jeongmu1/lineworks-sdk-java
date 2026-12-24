@@ -3,19 +3,25 @@ package io.github.jeongmu1.lineworks.auth
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
 import java.util.logging.Logger
 import java.util.logging.SimpleFormatter
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLParameters
 import spock.lang.Specification
 
 class HttpTokenEndpointSpec extends Specification {
@@ -456,6 +462,21 @@ class HttpTokenEndpointSpec extends Specification {
         e.cause instanceof IOException
     }
 
+    def "wraps a runtime failure from the client"() {
+        given: "a client whose exchange fails with a runtime exception, as a throwing cookie handler would"
+        def failure = new IllegalStateException("cookie handler failed")
+
+        when:
+        create(httpClient: new FailingHttpClient(failure)).refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 0
+        e.error == null
+        e.message == "Token request failed"
+        e.cause.is(failure)
+    }
+
     def "times out after the request timeout"() {
         given:
         respond(200, OK_BODY, Duration.ofSeconds(1))
@@ -549,6 +570,42 @@ class HttpTokenEndpointSpec extends Specification {
             exchange.close()
         }
         server.start()
+    }
+
+    /**
+     * A client whose every exchange completes with the given failure. A Groovy map coercion cannot stand in here:
+     * its proxy is defined in the java.net.http class loader, which cannot see Groovy.
+     */
+    static class FailingHttpClient extends HttpClient {
+        final Throwable failure
+
+        FailingHttpClient(Throwable failure) { this.failure = failure }
+
+        @Override
+        <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+            CompletableFuture.failedFuture(failure)
+        }
+
+        @Override
+        <T> CompletableFuture<HttpResponse<T>> sendAsync(
+                HttpRequest request, HttpResponse.BodyHandler<T> handler, HttpResponse.PushPromiseHandler<T> push) {
+            CompletableFuture.failedFuture(failure)
+        }
+
+        @Override
+        <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+            throw new UnsupportedOperationException()
+        }
+
+        @Override Optional<CookieHandler> cookieHandler() { Optional.empty() }
+        @Override Optional<Duration> connectTimeout() { Optional.empty() }
+        @Override HttpClient.Redirect followRedirects() { HttpClient.Redirect.NEVER }
+        @Override Optional<ProxySelector> proxy() { Optional.empty() }
+        @Override SSLContext sslContext() { SSLContext.getDefault() }
+        @Override SSLParameters sslParameters() { new SSLParameters() }
+        @Override Optional<Authenticator> authenticator() { Optional.empty() }
+        @Override HttpClient.Version version() { HttpClient.Version.HTTP_1_1 }
+        @Override Optional<Executor> executor() { Optional.empty() }
     }
 
     /** Decodes an application/x-www-form-urlencoded body. */

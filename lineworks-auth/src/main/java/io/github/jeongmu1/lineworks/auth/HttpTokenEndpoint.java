@@ -191,9 +191,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         if (cause instanceof IOException) {
             return new LineWorksAuthException("Token request could not be sent", cause);
         }
-        if (cause instanceof RuntimeException runtime) {
-            return runtime;
-        }
+        // A runtime failure, such as one from a supplied client's cookie handler, is wrapped too, so the caller
+        // can still fall back to a new token or to the cached one.
         if (cause instanceof Error error) {
             throw error;
         }
