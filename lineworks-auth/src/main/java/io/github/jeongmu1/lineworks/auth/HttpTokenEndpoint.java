@@ -173,7 +173,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         Map<String, String> form = form("urn:ietf:params:oauth:grant-type:jwt-bearer");
         form.put("assertion", assertion);
         form.put("scope", String.join(" ", scopes));
-        return exchange(form, scopes);
+        return exchange(form, scopes, "requested");
     }
 
     @Override
@@ -182,7 +182,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         Objects.requireNonNull(scopes, "scopes must not be null");
         Map<String, String> form = form("refresh_token");
         form.put("refresh_token", refreshToken);
-        return exchange(form, scopes);
+        return exchange(form, scopes, "previously granted");
     }
 
     /** Starts a form with the fields every grant shares. */
@@ -194,14 +194,18 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         return form;
     }
 
-    private IssuedToken exchange(Map<String, String> form, Set<String> requestedScopes) {
+    /**
+     * Sends the form. {@code expectedScopes} become the token's scopes when the response omits them;
+     * {@code expectedBasis} names where they came from in the scope mismatch warning.
+     */
+    private IssuedToken exchange(Map<String, String> form, Set<String> expectedScopes, String expectedBasis) {
         // expires_in counts from when the server generated the response, which is after this instant.
         Instant requestedAt = clock.instant();
         HttpResponse<String> response = send(form);
         if (response.statusCode() / 100 != 2) {
             throw toException(response, form);
         }
-        return toIssuedToken(response, requestedScopes, requestedAt);
+        return toIssuedToken(response, expectedScopes, expectedBasis, requestedAt);
     }
 
     private HttpResponse<String> send(Map<String, String> form) {
@@ -253,7 +257,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         return new LineWorksAuthException("Token request failed", cause);
     }
 
-    private IssuedToken toIssuedToken(HttpResponse<String> response, Set<String> requestedScopes, Instant requestedAt) {
+    private IssuedToken toIssuedToken(
+            HttpResponse<String> response, Set<String> expectedScopes, String expectedBasis, Instant requestedAt) {
         if (response.body() == null) {
             throw malformed(response, "body exceeds " + MAX_RESPONSE_BYTES + " bytes");
         }
@@ -270,8 +275,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         // A blank refresh_token is treated like an absent one: the caller keeps its current refresh token.
         String refreshToken = json.get("refresh_token") instanceof String value && !value.isBlank() ? value : null;
         Set<String> scopes = json.get("scope") instanceof String value
-                ? grantedScopes(splitScopes(value), requestedScopes)
-                : requestedScopes;
+                ? grantedScopes(splitScopes(value), expectedScopes, expectedBasis)
+                : expectedScopes;
         Instant expiresAt;
         try {
             expiresAt = requestedAt.plusSeconds(expiresIn);
@@ -298,14 +303,15 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         throw malformed(response, "invalid expires_in");
     }
 
-    /** Trusts the server's scopes, but warns when they differ from what was requested. */
-    private static Set<String> grantedScopes(Set<String> granted, Set<String> requested) {
-        if (!granted.equals(requested)) {
+    /** Trusts the server's scopes, but warns when they differ from the expected ones. */
+    private static Set<String> grantedScopes(Set<String> granted, Set<String> expected, String expectedBasis) {
+        if (!granted.equals(expected)) {
             LOGGER.log(
                     System.Logger.Level.WARNING,
-                    "Granted scopes {0} differ from requested scopes {1}",
+                    "Granted scopes {0} differ from {1} scopes {2}",
                     new TreeSet<>(granted),
-                    new TreeSet<>(requested));
+                    expectedBasis,
+                    new TreeSet<>(expected));
         }
         return granted;
     }

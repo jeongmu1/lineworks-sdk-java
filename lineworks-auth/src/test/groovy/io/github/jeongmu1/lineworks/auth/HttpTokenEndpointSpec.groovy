@@ -385,7 +385,7 @@ class HttpTokenEndpointSpec extends Specification {
         call << ["issue", "refresh"]
     }
 
-    def "#call keeps the granted scopes and warns when they differ from the requested ones"(String call) {
+    def "#call keeps the granted scopes and warns when they differ from the #basis ones"(String call, String basis) {
         given:
         respond(200, '{"access_token":"at","expires_in":"3600","scope":"bot user.read"}')
 
@@ -394,10 +394,12 @@ class HttpTokenEndpointSpec extends Specification {
 
         then:
         issued.token().scopes() == ["bot", "user.read"] as Set
-        warnings == ["Granted scopes [bot, user.read] differ from requested scopes [bot]"]
+        warnings == ["Granted scopes [bot, user.read] differ from " + basis + " scopes [bot]"]
 
         where:
-        call << ["issue", "refresh"]
+        call      | basis
+        "issue"   | "requested"
+        "refresh" | "previously granted"
     }
 
     def "#call does not warn when the granted scopes match in a different order"(String call) {
