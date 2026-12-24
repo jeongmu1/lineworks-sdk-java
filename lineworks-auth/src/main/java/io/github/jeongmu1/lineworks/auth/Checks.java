@@ -28,6 +28,37 @@ final class Checks {
     }
 
     /**
+     * Removes leading and trailing whitespace, as defined by {@link #isSpace(int)}. Unlike {@link String#strip()},
+     * it also removes U+00A0 and a byte order mark.
+     *
+     * @param text the text to strip
+     * @return the text without surrounding whitespace
+     */
+    static String strip(String text) {
+        int start = 0;
+        int end = text.length();
+        while (start < end && isSpace(text.codePointAt(start))) {
+            start += Character.charCount(text.codePointAt(start));
+        }
+        while (end > start && isSpace(text.codePointBefore(end))) {
+            end -= Character.charCount(text.codePointBefore(end));
+        }
+        return text.substring(start, end);
+    }
+
+    /**
+     * Removes every whitespace character, as defined by {@link #isSpace(int)}.
+     *
+     * @param text the text to clean
+     * @return the text without whitespace
+     */
+    static String removeSpaces(String text) {
+        StringBuilder kept = new StringBuilder(text.length());
+        text.codePoints().filter(codePoint -> !isSpace(codePoint)).forEach(kept::appendCodePoint);
+        return kept.toString();
+    }
+
+    /**
      * Requires a non-null string that has a character other than whitespace, as defined by {@link #isSpace(int)}.
      *
      * @param value the value to check

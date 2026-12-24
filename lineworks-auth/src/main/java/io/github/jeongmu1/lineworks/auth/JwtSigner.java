@@ -10,6 +10,8 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.Objects;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Creates RS256-signed JWT assertions for the LINE WORKS service account token request.
@@ -24,6 +26,12 @@ final class JwtSigner {
     private static final String HEADER = base64Url("{\"alg\":\"RS256\",\"typ\":\"JWT\"}");
     private static final String PEM_BEGIN = "-----BEGIN PRIVATE KEY-----";
     private static final String PEM_END = "-----END PRIVATE KEY-----";
+
+    /** Matches a PEM header label. Only upper-case labels of normal length are quoted, never key text. */
+    private static final Pattern PEM_LABEL = Pattern.compile("-----BEGIN ([A-Z0-9 ]{1,40})-----");
+
+    private static final String NOT_PEM = "privateKey is not a PKCS#8 PEM (expected '" + PEM_BEGIN + "')";
+    private static final String CONVERT = "convert it with 'openssl pkcs8 -topk8 -nocrypt -in <key> -out <new key>'";
 
     private final String clientId;
     private final String serviceAccountId;
@@ -71,15 +79,17 @@ final class JwtSigner {
     }
 
     private static RSAPrivateKey parsePrivateKey(String pem) {
-        String text = pem.strip();
-        // The length check rejects markers that overlap, such as "-----BEGIN PRIVATE KEY-----END PRIVATE KEY-----".
-        if (text.length() < PEM_BEGIN.length() + PEM_END.length()
-                || !text.startsWith(PEM_BEGIN)
-                || !text.endsWith(PEM_END)) {
-            throw new IllegalArgumentException("privateKey is not a PKCS#8 PEM (expected '" + PEM_BEGIN + "')");
+        // A PEM stored on one line in an environment variable or YAML often has literal "\n" for each line break.
+        // Base64 has no backslash, so turning them back into line breaks cannot change the key.
+        String text = Checks.strip(pem.replace("\\r", "").replace("\\n", "\n"));
+        if (!text.startsWith(PEM_BEGIN)) {
+            throw new IllegalArgumentException(notPkcs8Message(text));
         }
-        String body = text.substring(PEM_BEGIN.length(), text.length() - PEM_END.length())
-                .replaceAll("\\s", "");
+        // The length check rejects markers that overlap, such as "-----BEGIN PRIVATE KEY-----END PRIVATE KEY-----".
+        if (text.length() < PEM_BEGIN.length() + PEM_END.length() || !text.endsWith(PEM_END)) {
+            throw new IllegalArgumentException(NOT_PEM);
+        }
+        String body = Checks.removeSpaces(text.substring(PEM_BEGIN.length(), text.length() - PEM_END.length()));
         try {
             byte[] der = Base64.getDecoder().decode(body);
             return (RSAPrivateKey) KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(der));
@@ -87,6 +97,21 @@ final class JwtSigner {
             // The cause is dropped on purpose: Base64 errors quote the offending key character.
             throw new IllegalArgumentException("privateKey is not a valid RSA PKCS#8 key");
         }
+    }
+
+    /** Explains a PEM of another type, or a value that is not a PEM at all, such as a file path. */
+    private static String notPkcs8Message(String text) {
+        Matcher label = PEM_LABEL.matcher(text);
+        if (!label.lookingAt()) {
+            return NOT_PEM + "; pass the key file's content, not its path";
+        }
+        return switch (label.group(1)) {
+            case "RSA PRIVATE KEY" -> "privateKey is a PKCS#1 key; " + CONVERT;
+            case "ENCRYPTED PRIVATE KEY" -> "privateKey is an encrypted key; " + CONVERT;
+            default ->
+                "privateKey is a '" + label.group() + "' PEM, not a PKCS#8 private key (expected '" + PEM_BEGIN
+                        + "'); if the file holds several PEM blocks, pass only the private key";
+        };
     }
 
     private static String base64Url(String json) {

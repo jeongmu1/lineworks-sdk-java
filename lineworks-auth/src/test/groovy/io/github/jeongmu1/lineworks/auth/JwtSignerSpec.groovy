@@ -83,10 +83,55 @@ class JwtSignerSpec extends Specification {
         where:
         description           | pem
         "a non-PEM value"     | "not a key"
-        "a PKCS#1 header"     | TestKeys.pkcs8Pem().replace("PRIVATE KEY", "RSA PRIVATE KEY")
+        "a label of key text" | "-----BEGIN ${keyBody()}-----\n${keyBody()}\n-----END PRIVATE KEY-----"
+        "a trailing block"    | TestKeys.pkcs8Pem() + "\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
         "broken Base64"       | "-----BEGIN PRIVATE KEY-----\n${keyBody()}!!\n-----END PRIVATE KEY-----"
         "an EC key"           | TestKeys.pkcs8Pem(TestKeys.EC)
         "overlapping markers" | "-----BEGIN PRIVATE KEY-----END PRIVATE KEY-----"
+    }
+
+    def "tells a file path from key content"() {
+        when:
+        new JwtSigner(new ServiceAccountCredentials("client-id", "secret", "sa@example", "/etc/lineworks/key.pem"), CLOCK)
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "privateKey is not a PKCS#8 PEM (expected '-----BEGIN PRIVATE KEY-----'); pass the key file's" +
+                " content, not its path"
+    }
+
+    def "names the PEM type and the fix for #description"(String pem, String message, String description) {
+        when:
+        new JwtSigner(new ServiceAccountCredentials("client-id", "secret", "sa@example", pem), CLOCK)
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == message
+        !e.message.contains(keyBody())
+        e.cause == null
+
+        where:
+        description             | pem                                                                           | message
+        "a PKCS#1 key"          | TestKeys.pkcs8Pem().replace("PRIVATE KEY", "RSA PRIVATE KEY")                | "privateKey is a PKCS#1 key; " + CONVERT
+        "an encrypted key"      | TestKeys.pkcs8Pem().replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY")          | "privateKey is an encrypted key; " + CONVERT
+        "a certificate"         | "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"               | wrongType("CERTIFICATE")
+        "a certificate bundle"  | "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n" + TestKeys.pkcs8Pem() | wrongType("CERTIFICATE")
+        "an EC key in SEC1"     | TestKeys.pkcs8Pem().replace("PRIVATE KEY", "EC PRIVATE KEY")                 | wrongType("EC PRIVATE KEY")
+    }
+
+    def "accepts a PEM #description"(String pem, String description) {
+        expect:
+        new JwtSigner(new ServiceAccountCredentials("client-id", "secret", "sa@example", pem), CLOCK).sign()
+
+        where:
+        description                                | pem
+        "on one line with literal \\n"             | TestKeys.pkcs8Pem().replace("\n", "\\n")
+        "on one line with literal \\r\\n"          | TestKeys.pkcs8Pem().replace("\n", "\\r\\n")
+        "with a leading BOM"                       | "\uFEFF" + TestKeys.pkcs8Pem()
+        "with a BOM and a trailing newline"        | "\uFEFF" + TestKeys.pkcs8Pem() + "\n"
+        "indented with no-break spaces"            | TestKeys.pkcs8Pem().readLines().collect { "\u00A0$it" }.join("\n")
+        "with a line separator inside the body"    | TestKeys.pkcs8Pem().replaceFirst("\n", "\n\u2028")
+        "with a trailing ideographic space"        | TestKeys.pkcs8Pem() + "\u3000"
     }
 
     def "accepts CRLF line endings and indentation"() {
@@ -95,6 +140,13 @@ class JwtSignerSpec extends Specification {
 
         expect:
         new JwtSigner(new ServiceAccountCredentials("client-id", "secret", "sa@example", pem), CLOCK).sign()
+    }
+
+    static final String CONVERT = "convert it with 'openssl pkcs8 -topk8 -nocrypt -in <key> -out <new key>'"
+
+    private static String wrongType(String label) {
+        "privateKey is a '-----BEGIN $label-----' PEM, not a PKCS#8 private key (expected '-----BEGIN PRIVATE KEY-----');" +
+                " if the file holds several PEM blocks, pass only the private key"
     }
 
     private static String sign() {

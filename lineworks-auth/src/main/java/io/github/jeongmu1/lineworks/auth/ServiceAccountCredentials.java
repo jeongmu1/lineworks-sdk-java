@@ -8,7 +8,8 @@ package io.github.jeongmu1.lineworks.auth;
  * @param clientId the app's Client ID, used as the JWT {@code iss} claim
  * @param clientSecret the app's Client Secret
  * @param serviceAccountId the Service Account ID, used as the JWT {@code sub} claim
- * @param privateKey the service account private key as PKCS#8 PEM content (not a file path)
+ * @param privateKey the service account private key as PKCS#8 PEM content (not a file path); a PEM on one line
+ *     with literal {@code \n} for each line break, as stored in an environment variable, is accepted
  */
 public record ServiceAccountCredentials(
         String clientId, String clientSecret, String serviceAccountId, String privateKey) {
