@@ -965,6 +965,38 @@ class LineWorksTokenManagerSpec extends Specification {
         renewed == second.token()
     }
 
+    def "keeps the cached token after a failed renewal with the longest retry interval"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, retryInterval: Duration.ofSeconds(Long.MAX_VALUE)])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def failed = NOW + Duration.ofMinutes(56)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, both the refresh and the reissue fail"
+        clock.instant = failed
+        def kept = manager.getToken()
+
+        then: "the cached token is returned"
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
+        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        kept == first.token()
+
+        when: "a later call while the token is still usable"
+        clock.instant = failed + Duration.ofMinutes(1)
+        def again = manager.getToken()
+
+        then: "sends no request"
+        0 * endpoint._
+        again == first.token()
+    }
+
     def "retries as soon as the cached token stops being usable, even within the retry interval"() {
         given:
         def clock = new MutableClock(NOW)

@@ -59,9 +59,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     private boolean marginWarned;
 
-    // When renewal may be tried again after every renewal failed and the cached token was kept; null if it may be
-    // tried now. Read and written only under lock.
-    private Instant retryAt;
+    // When every renewal last failed and the cached token was kept; null if renewal may be tried now. Read and
+    // written only under lock.
+    private Instant failedAt;
 
     // The latest renewal failure; written only under lock. Each failure is a new exception, so a different reference
     // after waiting for the lock means a renewal failed meanwhile. Volatile because getToken() reads it before waiting.
@@ -138,7 +138,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             RuntimeException failure = lastFailure;
             if (failure != failureSeen) throw shared(failure);
             // After a failed renewal, keep the usable cached token instead of hitting the endpoint on every call.
-            if (retryAt != null && isUsable(latest) && clock.instant().isBefore(retryAt)) {
+            if (failedAt != null && isUsable(latest) && isWithinRetryInterval()) {
                 return latest.issued().token();
             }
 
@@ -155,13 +155,13 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             if (renewed == previous) {
                 // An interrupt says nothing about the endpoint, so it does not delay the next caller.
                 if (!Thread.currentThread().isInterrupted()) {
-                    retryAt = clock.instant().plus(retryInterval);
+                    failedAt = clock.instant();
                 }
                 return previous.token();
             }
 
             warnIfMarginTooLong(renewed.token());
-            retryAt = null;
+            failedAt = null;
             state = new TokenState(renewed, false);
             return renewed.token();
         } finally {
@@ -201,6 +201,11 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     private boolean isFresh(TokenState s) {
         return hasMoreThan(s, margin);
+    }
+
+    // Compares the elapsed time instead of adding the interval to the clock, which overflows for huge intervals.
+    private boolean isWithinRetryInterval() {
+        return Duration.between(failedAt, clock.instant()).compareTo(retryInterval) < 0;
     }
 
     private boolean isUsable(TokenState s) {
