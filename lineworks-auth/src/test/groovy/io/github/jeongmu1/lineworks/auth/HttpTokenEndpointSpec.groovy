@@ -554,10 +554,37 @@ class HttpTokenEndpointSpec extends Specification {
 
         then:
         def e = thrown(LineWorksAuthException)
-        e.status == 0
-        e.message == "Token request could not be sent"
-        e.cause instanceof IOException
-        e.cause.message == "Token response body exceeds 65536 bytes"
+        e.status == 200
+        e.message == "Malformed token response (HTTP 200): body exceeds 65536 bytes"
+    }
+
+    def "keeps the status of an error response larger than the limit"() {
+        given: "a proxy error page that repeats the request"
+        respond(403, "x" * HttpTokenEndpoint.MAX_RESPONSE_BYTES + "client-secret")
+
+        when:
+        endpoint().refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 403
+        e.error == null
+        e.message == "Token request failed with HTTP 403"
+    }
+
+    def "rejects a declared Content-Length larger than the limit without reading the body"() {
+        given: "a server that declares a large body, sends one byte, then stalls"
+        respondDeclaringAndStall(200, HttpTokenEndpoint.MAX_RESPONSE_BYTES + 1)
+
+        when:
+        long started = System.nanoTime()
+        endpoint(Duration.ofSeconds(5)).refresh("rt", SCOPES)
+
+        then: "it stops at the headers instead of waiting for the body until the timeout"
+        def e = thrown(LineWorksAuthException)
+        e.status == 200
+        e.message == "Malformed token response (HTTP 200): body exceeds 65536 bytes"
+        Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(2)
     }
 
     def "accepts a response body of exactly the limit"() {
@@ -718,6 +745,21 @@ class HttpTokenEndpointSpec extends Specification {
         @Override Optional<Authenticator> authenticator() { Optional.empty() }
         @Override HttpClient.Version version() { HttpClient.Version.HTTP_1_1 }
         @Override Optional<Executor> executor() { Optional.empty() }
+    }
+
+    /** Starts a server that declares a body of {@code length} bytes, sends one byte, then stalls until the spec ends. */
+    void respondDeclaringAndStall(int status, long length) {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/token") { HttpExchange exchange ->
+            exchange.requestBody.readAllBytes()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(status, length)
+            exchange.responseBody.write("{".getBytes(StandardCharsets.UTF_8))
+            exchange.responseBody.flush()
+            stalled.await(5, TimeUnit.SECONDS)
+            exchange.close()
+        }
+        server.start()
     }
 
     /** Decodes an application/x-www-form-urlencoded body. */

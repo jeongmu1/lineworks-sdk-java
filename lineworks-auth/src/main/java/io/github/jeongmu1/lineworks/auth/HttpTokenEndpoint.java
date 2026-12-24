@@ -209,8 +209,10 @@ final class HttpTokenEndpoint implements TokenEndpoint {
                 .POST(HttpRequest.BodyPublishers.ofString(encode(form)))
                 .build();
         // HttpRequest.timeout() stops at the response headers; the deadline on get() also covers the body.
-        CompletableFuture<HttpResponse<String>> future =
-                httpClient.sendAsync(request, info -> new LimitedBodySubscriber());
+        CompletableFuture<HttpResponse<String>> future = httpClient.sendAsync(
+                request,
+                info -> new LimitedBodySubscriber(
+                        info.headers().firstValueAsLong("Content-Length").orElse(-1)));
         try {
             return future.get(requestTimeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
@@ -244,6 +246,9 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     }
 
     private IssuedToken toIssuedToken(HttpResponse<String> response, Set<String> requestedScopes) {
+        if (response.body() == null) {
+            throw malformed(response, "body exceeds " + MAX_RESPONSE_BYTES + " bytes");
+        }
         Map<String, Object> json;
         try {
             json = Json.parseObject(response.body());
@@ -303,11 +308,14 @@ final class HttpTokenEndpoint implements TokenEndpoint {
                 .collect(Collectors.toUnmodifiableSet());
     }
 
-    /** Maps a non-2xx response. A body that is not a JSON object leaves error and description empty. */
+    /**
+     * Maps a non-2xx response. A body that is not a JSON object, or that was dropped for exceeding
+     * {@link #MAX_RESPONSE_BYTES}, leaves error and description empty.
+     */
     private static LineWorksAuthException toException(HttpResponse<String> response, Map<String, String> form) {
         Map<String, Object> json;
         try {
-            json = Json.parseObject(response.body());
+            json = response.body() == null ? Map.of() : Json.parseObject(response.body());
         } catch (IllegalArgumentException e) {
             json = Map.of();
         }
@@ -344,14 +352,20 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     }
 
     /**
-     * Collects the body as UTF-8, the encoding JSON requires, and fails with an {@link IOException} once it grows
-     * past {@link #MAX_RESPONSE_BYTES}. It completes inside the response future, so the deadline on get() still covers
-     * the whole body.
+     * Collects the body as UTF-8, the encoding JSON requires. Once the body is declared or grows past
+     * {@link #MAX_RESPONSE_BYTES}, it stops reading and completes with a {@code null} body, so the caller still sees
+     * the status code. It completes inside the response future, so the deadline on get() still covers the whole body.
      */
     private static final class LimitedBodySubscriber implements HttpResponse.BodySubscriber<String> {
         private final CompletableFuture<String> result = new CompletableFuture<>();
         private final ByteArrayOutputStream body = new ByteArrayOutputStream();
+        private final long declaredLength;
         private Flow.Subscription subscription;
+
+        /** @param declaredLength the Content-Length of the response, or -1 if it has none */
+        LimitedBodySubscriber(long declaredLength) {
+            this.declaredLength = declaredLength;
+        }
 
         @Override
         public CompletionStage<String> getBody() {
@@ -361,6 +375,10 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         @Override
         public void onSubscribe(Flow.Subscription subscription) {
             this.subscription = subscription;
+            if (declaredLength > MAX_RESPONSE_BYTES) {
+                drop();
+                return;
+            }
             subscription.request(Long.MAX_VALUE);
         }
 
@@ -369,9 +387,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             if (result.isDone()) return;
             for (ByteBuffer buffer : buffers) {
                 if (buffer.remaining() > MAX_RESPONSE_BYTES - body.size()) {
-                    subscription.cancel();
-                    result.completeExceptionally(
-                            new IOException("Token response body exceeds " + MAX_RESPONSE_BYTES + " bytes"));
+                    drop();
                     return;
                 }
                 byte[] bytes = new byte[buffer.remaining()];
@@ -388,6 +404,11 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         @Override
         public void onComplete() {
             result.complete(body.toString(StandardCharsets.UTF_8));
+        }
+
+        private void drop() {
+            subscription.cancel();
+            result.complete(null);
         }
     }
 
