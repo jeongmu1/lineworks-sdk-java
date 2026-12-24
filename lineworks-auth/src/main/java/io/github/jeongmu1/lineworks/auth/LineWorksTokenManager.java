@@ -5,6 +5,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
@@ -21,7 +22,9 @@ import java.util.concurrent.locks.ReentrantLock;
  *   <li>with a new JWT if the refresh fails for any reason other than an interrupt of the calling thread, or if
  *       there is no refresh token;
  *   <li>if that fails too, the cached token is still returned while it is outside the
- *       {@linkplain Builder#safetyMargin(Duration) safety margin}; otherwise the failure is thrown.
+ *       {@linkplain Builder#safetyMargin(Duration) safety margin}; otherwise the failure is thrown. While the
+ *       cached token is returned this way, renewal is tried again at most once per
+ *       {@linkplain Builder#retryInterval(Duration) retry interval}.
  * </ol>
  *
  * <p>Only one renewal runs at a time. While it runs, other callers get the cached token if it is outside the safety
@@ -44,6 +47,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     static final Duration DEFAULT_MARGIN = Duration.ofMinutes(5);
     static final Duration DEFAULT_SAFETY_MARGIN = Duration.ofSeconds(30);
+    static final Duration DEFAULT_RETRY_INTERVAL = Duration.ofSeconds(10);
 
     private static final System.Logger LOGGER = System.getLogger(LineWorksTokenManager.class.getName());
 
@@ -55,6 +59,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     private boolean marginWarned;
 
+    // When renewal may be tried again after every renewal failed and the cached token was kept; null if it may be
+    // tried now. Read and written only under lock.
+    private Instant retryAt;
+
     // The latest renewal failure; written only under lock. Each failure is a new exception, so a different reference
     // after waiting for the lock means a renewal failed meanwhile. Volatile because getToken() reads it before waiting.
     @SuppressWarnings("java:S3077")
@@ -65,6 +73,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     private final Set<String> scopes;
     private final Duration margin;
     private final Duration safetyMargin;
+    private final Duration retryInterval;
     private final Clock clock;
 
     private LineWorksTokenManager(
@@ -73,6 +82,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             final Set<String> scopes,
             final Duration margin,
             final Duration safetyMargin,
+            final Duration retryInterval,
             final Clock clock) {
         Objects.requireNonNull(jwtSigner, "jwtSigner must not be null");
         Objects.requireNonNull(endpoint, "endpoint must not be null");
@@ -80,6 +90,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         Objects.requireNonNull(clock, "clock must not be null");
         Checks.requirePositive(margin, "margin");
         Checks.requirePositive(safetyMargin, "safetyMargin");
+        Checks.requirePositive(retryInterval, "retryInterval");
         if (scopes.isEmpty()) {
             throw new IllegalArgumentException("scopes must not be empty");
         }
@@ -92,6 +103,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         this.scopes = Set.copyOf(scopes);
         this.margin = margin;
         this.safetyMargin = safetyMargin;
+        this.retryInterval = retryInterval;
         this.clock = clock;
     }
 
@@ -125,6 +137,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             // would otherwise retry in turn, and the last one would wait for all of them.
             RuntimeException failure = lastFailure;
             if (failure != failureSeen) throw shared(failure);
+            // After a failed renewal, keep the usable cached token instead of hitting the endpoint on every call.
+            if (retryAt != null && isUsable(latest) && clock.instant().isBefore(retryAt)) {
+                return latest.issued().token();
+            }
 
             IssuedToken previous = latest == null ? null : latest.issued();
             IssuedToken renewed;
@@ -136,9 +152,16 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
                 throw e;
             }
             // renew() hands back the cached token when every renewal failed; nothing new to store or check.
-            if (renewed == previous) return previous.token();
+            if (renewed == previous) {
+                // An interrupt says nothing about the endpoint, so it does not delay the next caller.
+                if (!Thread.currentThread().isInterrupted()) {
+                    retryAt = clock.instant().plus(retryInterval);
+                }
+                return previous.token();
+            }
 
             warnIfMarginTooLong(renewed.token());
+            retryAt = null;
             state = new TokenState(renewed, false);
             return renewed.token();
         } finally {
@@ -286,6 +309,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         private TokenEndpoint endpoint;
         private Duration margin = DEFAULT_MARGIN;
         private Duration safetyMargin = DEFAULT_SAFETY_MARGIN;
+        private Duration retryInterval = DEFAULT_RETRY_INTERVAL;
         private URI tokenUri = HttpTokenEndpoint.DEFAULT_URI;
         private Duration connectTimeout = HttpTokenEndpoint.DEFAULT_CONNECT_TIMEOUT;
         // Track explicit calls: null is a value to reject in build(), not "unset".
@@ -320,6 +344,21 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          */
         public Builder safetyMargin(final Duration safetyMargin) {
             this.safetyMargin = safetyMargin;
+            return this;
+        }
+
+        /**
+         * Sets how long to wait before trying a renewal again after every renewal failed while the cached token was
+         * still usable. Defaults to 10 seconds.
+         *
+         * <p>Until then, calls return the cached token without a request, so an outage does not send token requests
+         * on every call. Once the cached token is within the safety margin, renewal is tried on the next call.
+         *
+         * @param retryInterval the retry interval; must be positive
+         * @return this builder
+         */
+        public Builder retryInterval(final Duration retryInterval) {
+            this.retryInterval = retryInterval;
             return this;
         }
 
@@ -405,7 +444,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * @return a new token manager
          * @throws NullPointerException if a required value is {@code null}
          * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} is empty, a
-         *     margin or timeout is not positive, {@code requestTimeout} is longer than {@link Long#MAX_VALUE}
+         *     margin, the retry interval or a timeout is not positive, {@code requestTimeout} is longer than {@link Long#MAX_VALUE}
          *     milliseconds, {@code margin} is not greater than {@code safetyMargin}, {@code tokenUri} is not an
          *     absolute https URI or an http URI to a loopback host, or {@code httpClient} follows redirects
          * @throws IllegalStateException if both {@link #connectTimeout(Duration)} and {@link #httpClient(HttpClient)}
@@ -414,7 +453,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         public LineWorksTokenManager build() {
             JwtSigner jwtSigner = new JwtSigner(credentials, clock);
             TokenEndpoint resolved = endpoint != null ? endpoint : createEndpoint();
-            return new LineWorksTokenManager(jwtSigner, resolved, scopes, margin, safetyMargin, clock);
+            return new LineWorksTokenManager(jwtSigner, resolved, scopes, margin, safetyMargin, retryInterval, clock);
         }
 
         private TokenEndpoint createEndpoint() {
