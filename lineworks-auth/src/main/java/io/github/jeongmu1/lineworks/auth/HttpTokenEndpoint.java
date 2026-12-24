@@ -50,8 +50,11 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     /** Form fields that carry a credential or a token and must never appear in an exception. */
     private static final List<String> SECRET_FIELDS = List.of("client_secret", "assertion", "refresh_token");
 
-    /** The longest request timeout, in whole milliseconds, that the deadline on the response can hold. */
-    private static final Duration MAX_REQUEST_TIMEOUT = Duration.ofMillis(Long.MAX_VALUE);
+    /**
+     * The longest connect or request timeout. Near {@link Long#MAX_VALUE} milliseconds the JDK overflows while
+     * computing the deadline and terminates the HttpClient, which breaks every other user of a shared client.
+     */
+    static final Duration MAX_TIMEOUT = Duration.ofMinutes(10);
 
     private final HttpClient httpClient;
     private final URI uri;
@@ -67,16 +70,13 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             Duration requestTimeout,
             Clock clock) {
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient must not be null");
-        this.uri = requireHttpUri(uri, "uri");
+        this.uri = requireHttpUri(uri);
         Objects.requireNonNull(credentials, "credentials must not be null");
         // Keep only what the token request needs, not the private key.
         this.clientId = credentials.clientId();
         this.clientSecret = credentials.clientSecret();
-        this.requestTimeout = Checks.requirePositive(requestTimeout, "requestTimeout");
-        // The deadline on get() is in milliseconds; reject a longer timeout now rather than after the request is sent.
-        if (requestTimeout.compareTo(MAX_REQUEST_TIMEOUT) > 0) {
-            throw new IllegalArgumentException("requestTimeout is too large");
-        }
+        this.requestTimeout = Checks.requireAtMost(
+                Checks.requirePositive(requestTimeout, "requestTimeout"), MAX_TIMEOUT, "requestTimeout");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
@@ -91,8 +91,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
      * @throws IllegalArgumentException if {@code uri} is not an absolute https URI or an http URI to a loopback
-     *     host, a timeout is not positive, or {@code requestTimeout} is longer than {@link Long#MAX_VALUE}
-     *     milliseconds
+     *     host, or a timeout is not positive or is longer than 10 minutes
      */
     static HttpTokenEndpoint create(
             ServiceAccountCredentials credentials,
@@ -100,9 +99,9 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             Duration connectTimeout,
             Duration requestTimeout,
             Clock clock) {
-        requireHttpUri(uri, "tokenUri");
         HttpClient httpClient = HttpClient.newBuilder()
-                .connectTimeout(Checks.requirePositive(connectTimeout, "connectTimeout"))
+                .connectTimeout(Checks.requireAtMost(
+                        Checks.requirePositive(connectTimeout, "connectTimeout"), MAX_TIMEOUT, "connectTimeout"))
                 .build();
         return new HttpTokenEndpoint(httpClient, uri, credentials, requestTimeout, clock);
     }
@@ -118,8 +117,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
      * @throws IllegalArgumentException if {@code uri} is not an absolute https URI or an http URI to a loopback
-     *     host, the timeout is not positive or is longer than {@link Long#MAX_VALUE} milliseconds, or
-     *     {@code httpClient} follows redirects
+     *     host, the timeout is not positive or is longer than 10 minutes, or {@code httpClient} follows
+     *     redirects or has a connect timeout longer than 10 minutes
      */
     static HttpTokenEndpoint withHttpClient(
             ServiceAccountCredentials credentials,
@@ -127,32 +126,34 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             HttpClient httpClient,
             Duration requestTimeout,
             Clock clock) {
-        requireHttpUri(uri, "tokenUri");
         Objects.requireNonNull(httpClient, "httpClient must not be null");
         // A 307 or 308 makes the client resend the POST body, with the client secret and tokens, to the new location.
         if (httpClient.followRedirects() != HttpClient.Redirect.NEVER) {
             throw new IllegalArgumentException(
                     "httpClient must not follow redirects: a redirect would resend the client secret and tokens");
         }
+        httpClient
+                .connectTimeout()
+                .ifPresent(timeout -> Checks.requireAtMost(timeout, MAX_TIMEOUT, "httpClient connect timeout"));
         return new HttpTokenEndpoint(httpClient, uri, credentials, requestTimeout, clock);
     }
 
-    private static URI requireHttpUri(URI uri, String name) {
-        Objects.requireNonNull(uri, name + " must not be null");
+    private static URI requireHttpUri(URI uri) {
+        Objects.requireNonNull(uri, "tokenUri must not be null");
         String scheme = uri.getScheme();
         if (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme)) {
-            throw new IllegalArgumentException(name + " must be an absolute http or https URI");
+            throw new IllegalArgumentException("tokenUri must be an absolute http or https URI");
         }
         try {
             // Run the HTTP client's own URI check now, so a URI it cannot send (such as http:token, which has no
             // host) fails at configuration instead of on the first token request.
             HttpRequest.newBuilder(uri);
         } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException(name + " must be an absolute http or https URI", e);
+            throw new IllegalArgumentException("tokenUri must be an absolute http or https URI", e);
         }
         // Plain http would send the client secret and tokens in clear text; allow it only for a local mock server.
         if ("http".equalsIgnoreCase(scheme) && !isLoopback(uri.getHost())) {
-            throw new IllegalArgumentException(name + " must use https unless it points to a loopback host");
+            throw new IllegalArgumentException("tokenUri must use https unless it points to a loopback host");
         }
         return uri;
     }

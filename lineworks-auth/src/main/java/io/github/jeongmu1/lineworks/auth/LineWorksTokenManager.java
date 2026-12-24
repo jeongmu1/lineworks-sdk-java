@@ -388,7 +388,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          *
          * <p>Cannot be combined with {@link #httpClient(HttpClient)}; set the connect timeout on that client instead.
          *
-         * @param connectTimeout the connect timeout; must be positive
+         * @param connectTimeout the connect timeout; must be positive and at most 10 minutes
          * @return this builder
          */
         public Builder connectTimeout(final Duration connectTimeout) {
@@ -408,7 +408,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * on a 307 or 308 response it would resend the request body, which holds the client secret and tokens, to
          * the new location.
          *
-         * @param httpClient the HTTP client; must not follow redirects
+         * @param httpClient the HTTP client; must not follow redirects, and its connect timeout, if set, must be at
+         *     most 10 minutes
          * @return this builder
          */
         public Builder httpClient(final HttpClient httpClient) {
@@ -424,7 +425,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * <p>When no usable token is cached, other callers of {@link LineWorksTokenManager#getToken()} wait for the
          * renewing request, so a long timeout also delays them.
          *
-         * @param requestTimeout the request timeout; must be positive and at most {@link Long#MAX_VALUE} milliseconds
+         * @param requestTimeout the request timeout; must be positive and at most 10 minutes
          * @return this builder
          */
         public Builder requestTimeout(final Duration requestTimeout) {
@@ -449,9 +450,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * @return a new token manager
          * @throws NullPointerException if a required value is {@code null}
          * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} is empty, a
-         *     margin, the retry interval or a timeout is not positive, {@code requestTimeout} is longer than {@link Long#MAX_VALUE}
-         *     milliseconds, {@code margin} is not greater than {@code safetyMargin}, {@code tokenUri} is not an
-         *     absolute https URI or an http URI to a loopback host, or {@code httpClient} follows redirects
+         *     margin or the retry interval is not positive, a timeout is not positive or is longer than 10
+         *     minutes, {@code margin} is not greater than {@code safetyMargin}, {@code tokenUri} is not an absolute
+         *     https URI or an http URI to a loopback host, or {@code httpClient} follows redirects or has a connect
+         *     timeout longer than 10 minutes
          * @throws IllegalStateException if both {@link #connectTimeout(Duration)} and {@link #httpClient(HttpClient)}
          *     were called
          */
@@ -465,7 +467,6 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             if (!httpClientSet) {
                 return HttpTokenEndpoint.create(credentials, tokenUri, connectTimeout, requestTimeout, clock);
             }
-            Objects.requireNonNull(httpClient, "httpClient must not be null");
             if (connectTimeoutSet) {
                 throw new IllegalStateException(
                         "connectTimeout cannot be combined with httpClient; set the connect timeout on the HttpClient");

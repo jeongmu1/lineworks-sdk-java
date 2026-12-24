@@ -12,6 +12,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.time.temporal.ChronoUnit
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
@@ -37,7 +38,7 @@ class HttpTokenEndpointSpec extends Specification {
     static final Logger JUL_LOGGER = Logger.getLogger(HttpTokenEndpoint.name)
     static final Map DEFAULTS = [
             httpClient    : HttpClient.newHttpClient(),
-            uri           : TOKEN_URI,
+            tokenUri      : TOKEN_URI,
             credentials   : TestKeys.credentials(),
             requestTimeout: Duration.ofSeconds(5),
             clock         : CLOCK,
@@ -87,7 +88,7 @@ class HttpTokenEndpointSpec extends Specification {
         e.message == "$field must not be null"
 
         where:
-        field << ["httpClient", "uri", "credentials", "requestTimeout", "clock"]
+        field << ["httpClient", "tokenUri", "credentials", "requestTimeout", "clock"]
     }
 
     def "rejects non-positive request timeout (#description)"(Duration timeout, String description) {
@@ -104,30 +105,45 @@ class HttpTokenEndpointSpec extends Specification {
         Duration.ofSeconds(-1) | "negative"
     }
 
-    def "rejects a request timeout too large for milliseconds"() {
+    def "rejects a request timeout longer than 10 minutes (#description)"(Duration timeout, String description) {
         when:
-        create([requestTimeout: Duration.ofSeconds(Long.MAX_VALUE)])
+        create([requestTimeout: timeout])
 
         then:
         def e = thrown(IllegalArgumentException)
-        e.message == "requestTimeout is too large"
+        e.message == "requestTimeout must be at most 10 minutes"
+
+        where:
+        timeout                             | description
+        Duration.ofMinutes(10).plusNanos(1) | "by one nanosecond"
+        Duration.ofMillis(Long.MAX_VALUE)   | "Long.MAX_VALUE milliseconds"
+        Duration.ofSeconds(Long.MAX_VALUE)  | "Long.MAX_VALUE seconds"
+        ChronoUnit.FOREVER.duration         | "forever"
     }
 
-    def "accepts the largest request timeout in milliseconds"() {
+    def "sends a request with a request timeout of exactly 10 minutes and leaves a shared client usable"() {
+        given:
+        respond(200, OK_BODY)
+        def uri = URI.create("http://127.0.0.1:${server.address.port}/token")
+        def shared = HttpClient.newHttpClient()
+
         when:
-        create([requestTimeout: Duration.ofMillis(Long.MAX_VALUE)])
+        def issued = create([httpClient: shared, tokenUri: uri, requestTimeout: Duration.ofMinutes(10)]).refresh("rt", SCOPES)
+        def other = shared.send(HttpRequest.newBuilder(uri).POST(HttpRequest.BodyPublishers.ofString("")).build(),
+                HttpResponse.BodyHandlers.ofString())
 
         then:
-        noExceptionThrown()
+        issued.token().accessToken() == "jp1-access"
+        other.statusCode() == 200
     }
 
     def "rejects plain http to the non-loopback host #uri"(String uri) {
         when:
-        create([uri: URI.create(uri)])
+        create([tokenUri: URI.create(uri)])
 
         then:
         def e = thrown(IllegalArgumentException)
-        e.message == "uri must use https unless it points to a loopback host"
+        e.message == "tokenUri must use https unless it points to a loopback host"
 
         where:
         uri << ["http://example.com/token", "http://10.0.0.1/token", "http://127.example.com/token"]
@@ -135,7 +151,7 @@ class HttpTokenEndpointSpec extends Specification {
 
     def "accepts plain http to the loopback host #uri"(String uri) {
         when:
-        create([uri: URI.create(uri)])
+        create([tokenUri: URI.create(uri)])
 
         then:
         noExceptionThrown()
@@ -147,11 +163,11 @@ class HttpTokenEndpointSpec extends Specification {
 
     def "rejects uri #uri"(String uri) {
         when:
-        create([uri: URI.create(uri)])
+        create([tokenUri: URI.create(uri)])
 
         then:
         def e = thrown(IllegalArgumentException)
-        e.message == "uri must be an absolute http or https URI"
+        e.message == "tokenUri must be an absolute http or https URI"
 
         where:
         uri << ["/oauth2/v2.0/token", "ftp://example.com/token", "http:token", "http:///token"]
@@ -159,7 +175,7 @@ class HttpTokenEndpointSpec extends Specification {
 
     def "accepts an https uri"() {
         when:
-        create([uri: URI.create("https://auth.worksmobile.com/oauth2/v2.0/token")])
+        create([tokenUri: URI.create("https://auth.worksmobile.com/oauth2/v2.0/token")])
 
         then:
         noExceptionThrown()
@@ -208,6 +224,38 @@ class HttpTokenEndpointSpec extends Specification {
         noExceptionThrown()
     }
 
+    def "withHttpClient rejects a client whose connect timeout is longer than 10 minutes (#description)"(
+            Duration timeout, String description) {
+        given:
+        def httpClient = HttpClient.newBuilder().connectTimeout(timeout).build()
+
+        when:
+        HttpTokenEndpoint.withHttpClient(TestKeys.credentials(), TOKEN_URI, httpClient, Duration.ofSeconds(5), CLOCK)
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "httpClient connect timeout must be at most 10 minutes"
+
+        where:
+        timeout                             | description
+        Duration.ofMinutes(10).plusNanos(1) | "by one nanosecond"
+        Duration.ofSeconds(Long.MAX_VALUE)  | "Long.MAX_VALUE seconds"
+        ChronoUnit.FOREVER.duration         | "forever"
+    }
+
+    def "withHttpClient accepts a client #description"(HttpClient httpClient, String description) {
+        when:
+        HttpTokenEndpoint.withHttpClient(TestKeys.credentials(), TOKEN_URI, httpClient, Duration.ofSeconds(5), CLOCK)
+
+        then:
+        noExceptionThrown()
+
+        where:
+        httpClient                                                             | description
+        HttpClient.newHttpClient()                                             | "without a connect timeout"
+        HttpClient.newBuilder().connectTimeout(Duration.ofMinutes(10)).build() | "with a connect timeout of exactly 10 minutes"
+    }
+
     def "create rejects null #field"(String field) {
         given:
         def args = [credentials   : TestKeys.credentials(), tokenUri: TOKEN_URI,
@@ -237,6 +285,34 @@ class HttpTokenEndpointSpec extends Specification {
         timeout                | description
         Duration.ZERO          | "zero"
         Duration.ofSeconds(-1) | "negative"
+    }
+
+    def "create rejects a connect timeout longer than 10 minutes (#description)"(Duration timeout, String description) {
+        when:
+        HttpTokenEndpoint.create(TestKeys.credentials(), TOKEN_URI, timeout, Duration.ofSeconds(5), CLOCK)
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "connectTimeout must be at most 10 minutes"
+
+        where:
+        timeout                             | description
+        Duration.ofMinutes(10).plusNanos(1) | "by one nanosecond"
+        Duration.ofSeconds(Long.MAX_VALUE)  | "Long.MAX_VALUE seconds"
+        ChronoUnit.FOREVER.duration         | "forever"
+    }
+
+    def "create sends a request with a connect timeout of exactly 10 minutes"() {
+        given:
+        respond(200, OK_BODY)
+        def uri = URI.create("http://127.0.0.1:${server.address.port}/token")
+
+        when:
+        def issued = HttpTokenEndpoint.create(
+                TestKeys.credentials(), uri, Duration.ofMinutes(10), Duration.ofSeconds(5), CLOCK).refresh("rt", SCOPES)
+
+        then:
+        issued.token().accessToken() == "jp1-access"
     }
 
     // Step 2: request
@@ -341,7 +417,7 @@ class HttpTokenEndpointSpec extends Specification {
         }
 
         when:
-        exchange(create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock), call, SCOPES)
+        exchange(create(tokenUri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock), call, SCOPES)
 
         then:
         def e = thrown(LineWorksAuthException)
@@ -368,7 +444,7 @@ class HttpTokenEndpointSpec extends Specification {
 
         when:
         def issued = exchange(
-                create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock), call, SCOPES)
+                create(tokenUri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock), call, SCOPES)
 
         then:
         issued.token().expiresAt() == NOW.plusSeconds(3600)
@@ -576,7 +652,7 @@ class HttpTokenEndpointSpec extends Specification {
         respond(400, '{"error":"bad xxabcyy","error_description":"rejected xxabcyy"}')
         def credentials = new ServiceAccountCredentials("client-id", "abc", "sa@example", TestKeys.pkcs8Pem())
         def endpoint = create(
-                uri: URI.create("http://127.0.0.1:${server.address.port}/token"), credentials: credentials)
+                tokenUri: URI.create("http://127.0.0.1:${server.address.port}/token"), credentials: credentials)
 
         when:
         endpoint.refresh("xxabcyy", SCOPES)
@@ -596,7 +672,7 @@ class HttpTokenEndpointSpec extends Specification {
                 ? new ServiceAccountCredentials("client-id", secret, "sa@example", TestKeys.pkcs8Pem())
                 : TestKeys.credentials()
         def endpoint = create(
-                uri: URI.create("http://127.0.0.1:${server.address.port}/token"), credentials: credentials)
+                tokenUri: URI.create("http://127.0.0.1:${server.address.port}/token"), credentials: credentials)
 
         when:
         call == "issue"
@@ -811,12 +887,12 @@ class HttpTokenEndpointSpec extends Specification {
     /** Creates an endpoint from {@link #DEFAULTS}, replacing the given arguments. */
     static HttpTokenEndpoint create(Map overrides = [:]) {
         def args = DEFAULTS + overrides
-        new HttpTokenEndpoint(args.httpClient, args.uri, args.credentials, args.requestTimeout, args.clock)
+        new HttpTokenEndpoint(args.httpClient, args.tokenUri, args.credentials, args.requestTimeout, args.clock)
     }
 
     /** Creates an endpoint that calls the server started by {@link #respond}. */
     HttpTokenEndpoint endpoint(Duration timeout = Duration.ofSeconds(5)) {
-        create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), requestTimeout: timeout)
+        create(tokenUri: URI.create("http://127.0.0.1:${server.address.port}/token"), requestTimeout: timeout)
     }
 
     /** Starts a server that records the request and answers with the given status and body after {@code delay}. */

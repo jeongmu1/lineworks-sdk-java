@@ -156,6 +156,27 @@ class LineWorksTokenManagerSpec extends Specification {
         "requestTimeout" | Duration.ofSeconds(-1) | "negative"
     }
 
+    def "rejects #field longer than 10 minutes"(String field) {
+        when:
+        create([(field): Duration.ofMinutes(10).plusNanos(1)])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "$field must be at most 10 minutes"
+
+        where:
+        field << ["connectTimeout", "requestTimeout"]
+    }
+
+    def "rejects an httpClient whose connect timeout is longer than 10 minutes"() {
+        when:
+        create([httpClient: HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(Long.MAX_VALUE)).build()])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "httpClient connect timeout must be at most 10 minutes"
+    }
+
     def "rejects tokenUri #uri"(String uri) {
         when:
         create([tokenUri: URI.create(uri)])
