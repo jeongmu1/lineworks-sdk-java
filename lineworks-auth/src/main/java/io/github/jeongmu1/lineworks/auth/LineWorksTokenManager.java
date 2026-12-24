@@ -16,7 +16,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * comes within the {@linkplain Builder#margin(Duration) margin} of its expiry, then it is renewed:
  *
  * <ol>
- *   <li>with the refresh token, keeping the previous refresh token when the response omits a new one;
+ *   <li>with the refresh token, keeping the previous refresh token when the response omits a new one, and the
+ *       scopes granted so far: the configured scopes are requested again only with a new JWT;
  *   <li>with a new JWT if the refresh fails for any reason, or if there is no refresh token;
  *   <li>if that fails too, the cached token is still returned while it is outside the
  *       {@linkplain Builder#safetyMargin(Duration) safety margin}; otherwise the failure is thrown.
