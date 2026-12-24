@@ -16,6 +16,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 final class HttpTokenEndpoint implements TokenEndpoint {
@@ -147,16 +151,37 @@ final class HttpTokenEndpoint implements TokenEndpoint {
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .POST(HttpRequest.BodyPublishers.ofString(encode(form)))
                 .build();
+        // HttpRequest.timeout() stops at the response headers; the deadline on get() also covers the body.
+        CompletableFuture<HttpResponse<String>> future =
+                httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString());
         try {
-            return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-        } catch (HttpTimeoutException e) {
+            return future.get(requestTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            future.cancel(true);
             throw new LineWorksAuthException("Token request timed out after " + requestTimeout, e);
-        } catch (IOException e) {
-            throw new LineWorksAuthException("Token request could not be sent", e);
         } catch (InterruptedException e) {
+            future.cancel(true);
             Thread.currentThread().interrupt();
             throw new LineWorksAuthException("Token request was interrupted", e);
+        } catch (ExecutionException e) {
+            throw toSendException(e.getCause());
         }
+    }
+
+    private RuntimeException toSendException(Throwable cause) {
+        if (cause instanceof HttpTimeoutException) {
+            return new LineWorksAuthException("Token request timed out after " + requestTimeout, cause);
+        }
+        if (cause instanceof IOException) {
+            return new LineWorksAuthException("Token request could not be sent", cause);
+        }
+        if (cause instanceof RuntimeException runtime) {
+            return runtime;
+        }
+        if (cause instanceof Error error) {
+            throw error;
+        }
+        return new LineWorksAuthException("Token request failed", cause);
     }
 
     private IssuedToken toIssuedToken(HttpResponse<String> response, Set<String> requestedScopes) {

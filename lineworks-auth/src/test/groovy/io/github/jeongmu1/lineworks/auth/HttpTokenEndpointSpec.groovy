@@ -9,6 +9,8 @@ import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
@@ -38,6 +40,8 @@ class HttpTokenEndpointSpec extends Specification {
 
     HttpServer server
     Map<String, String> received = [:]
+    /** Released in cleanup so a stalled handler from {@link #respondAndStall} lets the server stop. */
+    CountDownLatch stalled = new CountDownLatch(1)
     List<String> warnings = []
     Handler warningHandler = new Handler() {
         @Override
@@ -58,6 +62,7 @@ class HttpTokenEndpointSpec extends Specification {
 
     def cleanup() {
         JUL_LOGGER.removeHandler(warningHandler)
+        stalled.countDown()
         server?.stop(0)
     }
 
@@ -410,6 +415,21 @@ class HttpTokenEndpointSpec extends Specification {
         e.cause instanceof HttpTimeoutException
     }
 
+    def "times out when the body stalls after the headers"() {
+        given: "a server that sends the headers and part of the body, then stalls"
+        respondAndStall()
+
+        when:
+        long started = System.nanoTime()
+        endpoint(Duration.ofMillis(200)).refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 0
+        e.message == "Token request timed out after PT0.2S"
+        Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(2)
+    }
+
     def "restores the interrupt flag"() {
         given:
         respond(200, OK_BODY)
@@ -456,6 +476,21 @@ class HttpTokenEndpointSpec extends Specification {
             exchange.responseHeaders.add("Content-Type", "application/json")
             exchange.sendResponseHeaders(status, bytes.length)
             exchange.responseBody.withCloseable { it.write(bytes) }
+        }
+        server.start()
+    }
+
+    /** Starts a server that sends the headers and the first byte of a body, then stalls until the spec ends. */
+    void respondAndStall() {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/token") { HttpExchange exchange ->
+            exchange.requestBody.readAllBytes()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.write("{".getBytes(StandardCharsets.UTF_8))
+            exchange.responseBody.flush()
+            stalled.await(5, TimeUnit.SECONDS)
+            exchange.close()
         }
         server.start()
     }

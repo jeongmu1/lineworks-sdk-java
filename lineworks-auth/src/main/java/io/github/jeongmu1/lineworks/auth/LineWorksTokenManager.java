@@ -297,7 +297,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         }
 
         /**
-         * Sets the maximum time to wait for a token endpoint response. Defaults to 10 seconds.
+         * Sets the maximum time to wait for a complete token endpoint response, body included. Defaults to 10
+         * seconds.
          *
          * <p>When no usable token is cached, other callers of {@link LineWorksTokenManager#getToken()} wait for the
          * renewing request, so a long timeout also delays them.
