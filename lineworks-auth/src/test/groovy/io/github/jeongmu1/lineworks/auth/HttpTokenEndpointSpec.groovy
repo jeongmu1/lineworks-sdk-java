@@ -26,8 +26,7 @@ class HttpTokenEndpointSpec extends Specification {
     static final Map DEFAULTS = [
             httpClient    : HttpClient.newHttpClient(),
             uri           : TOKEN_URI,
-            clientId      : "client-id",
-            clientSecret  : "client-secret",
+            credentials   : TestKeys.credentials(),
             requestTimeout: Duration.ofSeconds(5),
             clock         : CLOCK,
     ]
@@ -73,25 +72,7 @@ class HttpTokenEndpointSpec extends Specification {
         e.message == "$field must not be null"
 
         where:
-        field << ["httpClient", "uri", "clientId", "clientSecret", "requestTimeout", "clock"]
-    }
-
-    def "rejects blank #field (#description)"(String field, String value, String description) {
-        when:
-        create([(field): value])
-
-        then:
-        def e = thrown(IllegalArgumentException)
-        e.message == "$field must not be blank"
-
-        where:
-        field          | value | description
-        "clientId"     | ""    | "empty"
-        "clientId"     | "  "  | "spaces"
-        "clientId"     | "\n"  | "newline"
-        "clientSecret" | ""    | "empty"
-        "clientSecret" | "  "  | "spaces"
-        "clientSecret" | "\n"  | "newline"
+        field << ["httpClient", "uri", "credentials", "requestTimeout", "clock"]
     }
 
     def "rejects non-positive request timeout (#description)"(Duration timeout, String description) {
@@ -455,8 +436,7 @@ class HttpTokenEndpointSpec extends Specification {
     /** Creates an endpoint from {@link #DEFAULTS}, replacing the given arguments. */
     static HttpTokenEndpoint create(Map overrides = [:]) {
         def args = DEFAULTS + overrides
-        new HttpTokenEndpoint(
-                args.httpClient, args.uri, args.clientId, args.clientSecret, args.requestTimeout, args.clock)
+        new HttpTokenEndpoint(args.httpClient, args.uri, args.credentials, args.requestTimeout, args.clock)
     }
 
     /** Creates an endpoint that calls the server started by {@link #respond}. */

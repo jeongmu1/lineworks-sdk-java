@@ -36,14 +36,15 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     HttpTokenEndpoint(
             HttpClient httpClient,
             URI uri,
-            String clientId,
-            String clientSecret,
+            ServiceAccountCredentials credentials,
             Duration requestTimeout,
             Clock clock) {
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient must not be null");
         this.uri = requireHttpUri(uri, "uri");
-        this.clientId = Checks.requireText(clientId, "clientId");
-        this.clientSecret = Checks.requireText(clientSecret, "clientSecret");
+        Objects.requireNonNull(credentials, "credentials must not be null");
+        // Keep only what the token request needs, not the private key.
+        this.clientId = credentials.clientId();
+        this.clientSecret = credentials.clientSecret();
         this.requestTimeout = Checks.requirePositive(requestTimeout, "requestTimeout");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
@@ -66,13 +67,11 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             Duration connectTimeout,
             Duration requestTimeout,
             Clock clock) {
-        Objects.requireNonNull(credentials, "credentials must not be null");
         requireHttpUri(uri, "tokenUri");
         HttpClient httpClient = HttpClient.newBuilder()
                 .connectTimeout(Checks.requirePositive(connectTimeout, "connectTimeout"))
                 .build();
-        return new HttpTokenEndpoint(
-                httpClient, uri, credentials.clientId(), credentials.clientSecret(), requestTimeout, clock);
+        return new HttpTokenEndpoint(httpClient, uri, credentials, requestTimeout, clock);
     }
 
     private static URI requireHttpUri(URI uri, String name) {
