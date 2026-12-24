@@ -160,7 +160,10 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             return future.get(requestTimeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             future.cancel(true);
-            throw new LineWorksAuthException("Token request timed out after " + requestTimeout, e);
+            // Match the cause the client reports when its own header timeout fires first.
+            HttpTimeoutException timeout = new HttpTimeoutException("Response not complete within " + requestTimeout);
+            timeout.initCause(e);
+            throw new LineWorksAuthException("Token request timed out after " + requestTimeout, timeout);
         } catch (InterruptedException e) {
             future.cancel(true);
             Thread.currentThread().interrupt();

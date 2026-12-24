@@ -429,6 +429,7 @@ class HttpTokenEndpointSpec extends Specification {
         def e = thrown(LineWorksAuthException)
         e.status == 0
         e.message == "Token request timed out after PT0.2S"
+        e.cause instanceof HttpTimeoutException
         Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(2)
     }
 
