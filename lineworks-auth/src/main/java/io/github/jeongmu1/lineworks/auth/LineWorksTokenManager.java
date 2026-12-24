@@ -287,9 +287,12 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         /**
          * Sets the token endpoint URI. Defaults to {@code https://auth.worksmobile.com/oauth2/v2.0/token}.
          *
-         * <p>Change it only to route requests through a proxy or to a mock server in tests.
+         * <p>Change it only for a mock server in tests. Plain http is accepted only for a loopback host
+         * ({@code localhost}, {@code 127.x.x.x} or {@code [::1]}), because the request carries the client secret and
+         * tokens. To reach the endpoint through a proxy, keep this URI and set the proxy on
+         * {@link #httpClient(HttpClient)}.
          *
-         * @param tokenUri the token endpoint URI; must be an absolute http or https URI
+         * @param tokenUri the token endpoint URI; must be an absolute https URI, or http to a loopback host
          * @return this builder
          */
         public Builder tokenUri(final URI tokenUri) {
@@ -365,7 +368,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} is empty, a
          *     margin or timeout is not positive, {@code requestTimeout} is longer than {@link Long#MAX_VALUE}
          *     milliseconds, {@code margin} is not greater than {@code safetyMargin}, {@code tokenUri} is not an
-         *     absolute http or https URI, or {@code httpClient} follows redirects
+         *     absolute https URI or an http URI to a loopback host, or {@code httpClient} follows redirects
          * @throws IllegalStateException if both {@link #connectTimeout(Duration)} and {@link #httpClient(HttpClient)}
          *     were called
          */

@@ -117,6 +117,30 @@ class HttpTokenEndpointSpec extends Specification {
         noExceptionThrown()
     }
 
+    def "rejects plain http to the non-loopback host #uri"(String uri) {
+        when:
+        create([uri: URI.create(uri)])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "uri must use https unless it points to a loopback host"
+
+        where:
+        uri << ["http://example.com/token", "http://10.0.0.1/token", "http://127.example.com/token"]
+    }
+
+    def "accepts plain http to the loopback host #uri"(String uri) {
+        when:
+        create([uri: URI.create(uri)])
+
+        then:
+        noExceptionThrown()
+
+        where:
+        uri << ["http://localhost:8080/token", "http://LOCALHOST/token", "http://127.0.0.1:1/token",
+                "http://[::1]:8080/token"]
+    }
+
     def "rejects uri #uri"(String uri) {
         when:
         create([uri: URI.create(uri)])

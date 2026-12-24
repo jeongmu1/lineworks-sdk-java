@@ -17,6 +17,7 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -86,7 +87,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      * @param clock the clock used to compute the token expiry
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
-     * @throws IllegalArgumentException if {@code uri} is not an absolute http(s) URI, a timeout is not positive, or
+     * @throws IllegalArgumentException if {@code uri} is not an absolute https URI or an http URI to a loopback
+     *     host, a timeout is not positive, or
      *     {@code requestTimeout} is longer than {@link Long#MAX_VALUE} milliseconds
      */
     static HttpTokenEndpoint create(
@@ -112,7 +114,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      * @param clock the clock used to compute the token expiry
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
-     * @throws IllegalArgumentException if {@code uri} is not an absolute http(s) URI, the timeout is not positive or
+     * @throws IllegalArgumentException if {@code uri} is not an absolute https URI or an http URI to a loopback
+     *     host, the timeout is not positive or
      *     is longer than {@link Long#MAX_VALUE} milliseconds, or {@code httpClient} follows redirects
      */
     static HttpTokenEndpoint withHttpClient(
@@ -144,7 +147,21 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException(name + " must be an absolute http or https URI", e);
         }
+        // Plain http would send the client secret and tokens in clear text; allow it only for a local mock server.
+        if ("http".equalsIgnoreCase(scheme) && !isLoopback(uri.getHost())) {
+            throw new IllegalArgumentException(name + " must use https unless it points to a loopback host");
+        }
         return uri;
+    }
+
+    /** Checks the host text only, so configuration never waits on a DNS lookup. */
+    private static boolean isLoopback(String host) {
+        if (host == null) return false;
+        String h = host.toLowerCase(Locale.ROOT);
+        return h.equals("localhost")
+                || h.matches("127(\\.\\d{1,3}){3}")
+                || h.equals("[::1]")
+                || h.equals("[0:0:0:0:0:0:0:1]");
     }
 
     @Override

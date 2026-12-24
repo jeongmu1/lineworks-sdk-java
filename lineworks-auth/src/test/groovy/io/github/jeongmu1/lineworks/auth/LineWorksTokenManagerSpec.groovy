@@ -116,12 +116,12 @@ class LineWorksTokenManagerSpec extends Specification {
         }
         server.start()
 
-        and: "a client that reaches it only as a proxy; the token URI host does not resolve"
+        and: "a client that reaches it only as a proxy; nothing listens on the token URI's own port"
         def httpClient = HttpClient.newBuilder()
                 .proxy(ProxySelector.of(new InetSocketAddress("127.0.0.1", server.address.port)))
                 .build()
         def manager = create([httpClient: httpClient,
-                              tokenUri  : URI.create("http://token.invalid/token"),
+                              tokenUri  : URI.create("http://localhost:1/token"),
                               clock     : CLOCK])
 
         when:
