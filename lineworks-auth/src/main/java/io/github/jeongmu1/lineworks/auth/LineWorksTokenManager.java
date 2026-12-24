@@ -318,7 +318,11 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * own connect timeout applies, so {@link #connectTimeout(Duration)} cannot be combined with this method.
          * {@link #requestTimeout(Duration)} still applies to each request. The manager does not close the client.
          *
-         * @param httpClient the HTTP client
+         * <p>The client must not follow redirects ({@link HttpClient.Redirect#NEVER}, the default for a new client):
+         * on a 307 or 308 response it would resend the request body, which holds the client secret and tokens, to
+         * the new location.
+         *
+         * @param httpClient the HTTP client; must not follow redirects
          * @return this builder
          */
         public Builder httpClient(final HttpClient httpClient) {
@@ -360,8 +364,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * @throws NullPointerException if a required value is {@code null}
          * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} is empty, a
          *     margin or timeout is not positive, {@code requestTimeout} is longer than {@link Long#MAX_VALUE}
-         *     milliseconds, {@code margin} is not greater than {@code safetyMargin}, or {@code tokenUri} is not an
-         *     absolute http or https URI
+         *     milliseconds, {@code margin} is not greater than {@code safetyMargin}, {@code tokenUri} is not an
+         *     absolute http or https URI, or {@code httpClient} follows redirects
          * @throws IllegalStateException if both {@link #connectTimeout(Duration)} and {@link #httpClient(HttpClient)}
          *     were called
          */

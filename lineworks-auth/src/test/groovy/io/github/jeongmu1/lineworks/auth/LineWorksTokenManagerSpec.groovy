@@ -85,6 +85,15 @@ class LineWorksTokenManagerSpec extends Specification {
         e.message == "connectTimeout cannot be combined with httpClient; set the connect timeout on the HttpClient"
     }
 
+    def "rejects an httpClient that follows redirects"() {
+        when:
+        create([httpClient: HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).build()])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "httpClient must not follow redirects: a redirect would resend the client secret and tokens"
+    }
+
     def "accepts httpClient with the other HTTP settings"() {
         when:
         create([httpClient    : HttpClient.newHttpClient(),

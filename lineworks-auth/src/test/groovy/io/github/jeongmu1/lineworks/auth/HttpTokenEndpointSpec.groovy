@@ -154,6 +154,32 @@ class HttpTokenEndpointSpec extends Specification {
         issued.token().accessToken() == "jp1-access"
     }
 
+    def "withHttpClient rejects a client that follows redirects (#redirect)"(HttpClient.Redirect redirect) {
+        given:
+        def httpClient = HttpClient.newBuilder().followRedirects(redirect).build()
+
+        when:
+        HttpTokenEndpoint.withHttpClient(TestKeys.credentials(), TOKEN_URI, httpClient, Duration.ofSeconds(5), CLOCK)
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "httpClient must not follow redirects: a redirect would resend the client secret and tokens"
+
+        where:
+        redirect << [HttpClient.Redirect.NORMAL, HttpClient.Redirect.ALWAYS]
+    }
+
+    def "withHttpClient accepts a client that never follows redirects"() {
+        given:
+        def httpClient = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build()
+
+        when:
+        HttpTokenEndpoint.withHttpClient(TestKeys.credentials(), TOKEN_URI, httpClient, Duration.ofSeconds(5), CLOCK)
+
+        then:
+        noExceptionThrown()
+    }
+
     def "create rejects null #field"(String field) {
         given:
         def args = [credentials   : TestKeys.credentials(), tokenUri: TOKEN_URI,

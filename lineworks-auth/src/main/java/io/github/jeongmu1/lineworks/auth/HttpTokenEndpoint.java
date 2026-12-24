@@ -107,13 +107,13 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      *
      * @param credentials the app credentials; only the Client ID and Client Secret are used
      * @param uri the token endpoint URI
-     * @param httpClient the HTTP client; its own connect timeout applies
+     * @param httpClient the HTTP client; its own connect timeout applies, and it must not follow redirects
      * @param requestTimeout the maximum time to wait for a response
      * @param clock the clock used to compute the token expiry
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
-     * @throws IllegalArgumentException if {@code uri} is not an absolute http(s) URI, or the timeout is not positive
-     *     or is longer than {@link Long#MAX_VALUE} milliseconds
+     * @throws IllegalArgumentException if {@code uri} is not an absolute http(s) URI, the timeout is not positive or
+     *     is longer than {@link Long#MAX_VALUE} milliseconds, or {@code httpClient} follows redirects
      */
     static HttpTokenEndpoint withHttpClient(
             ServiceAccountCredentials credentials,
@@ -122,6 +122,12 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             Duration requestTimeout,
             Clock clock) {
         requireHttpUri(uri, "tokenUri");
+        Objects.requireNonNull(httpClient, "httpClient must not be null");
+        // A 307 or 308 makes the client resend the POST body, with the client secret and tokens, to the new location.
+        if (httpClient.followRedirects() != HttpClient.Redirect.NEVER) {
+            throw new IllegalArgumentException(
+                    "httpClient must not follow redirects: a redirect would resend the client secret and tokens");
+        }
         return new HttpTokenEndpoint(httpClient, uri, credentials, requestTimeout, clock);
     }
 
