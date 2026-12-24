@@ -15,6 +15,7 @@ import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -29,6 +30,7 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 final class HttpTokenEndpoint implements TokenEndpoint {
 
@@ -320,14 +322,18 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      */
     private static String mask(String text, Map<String, String> form) {
         if (text == null) return null;
+        // Longest first: masking a shorter value first could break up a longer one that contains it, such as a
+        // refresh token that contains the client secret or the encoded form of a value, and leave its other parts.
+        List<String> secrets = SECRET_FIELDS.stream()
+                .map(form::get)
+                .filter(value -> value != null && !value.isEmpty())
+                .flatMap(value -> Stream.of(value, URLEncoder.encode(value, StandardCharsets.UTF_8)))
+                .distinct()
+                .sorted(Comparator.comparingInt(String::length).reversed())
+                .toList();
         String masked = text;
-        for (String field : SECRET_FIELDS) {
-            String value = form.get(field);
-            if (value != null && !value.isEmpty()) {
-                // Replace the encoded form first, so masking the raw value cannot break up an encoded match.
-                masked = masked.replace(URLEncoder.encode(value, StandardCharsets.UTF_8), "***");
-                masked = masked.replace(value, "***");
-            }
+        for (String secret : secrets) {
+            masked = masked.replace(secret, "***");
         }
         return masked;
     }

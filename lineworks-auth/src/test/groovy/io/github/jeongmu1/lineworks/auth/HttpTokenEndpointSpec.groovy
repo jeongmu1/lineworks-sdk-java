@@ -484,6 +484,22 @@ class HttpTokenEndpointSpec extends Specification {
         "refresh" | "refresh_token" | "jp1-refresh-value"
     }
 
+    def "masks a secret that contains another secret"() {
+        given: "a refresh token that contains the client secret, echoed in both error fields"
+        respond(400, '{"error":"bad xxabcyy","error_description":"rejected xxabcyy"}')
+        def credentials = new ServiceAccountCredentials("client-id", "abc", "sa@example", TestKeys.pkcs8Pem())
+        def endpoint = create(
+                uri: URI.create("http://127.0.0.1:${server.address.port}/token"), credentials: credentials)
+
+        when:
+        endpoint.refresh("xxabcyy", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.error == "bad ***"
+        e.message == "Token request failed with HTTP 400: bad *** (rejected ***)"
+    }
+
     def "#call masks the form-encoded #field when the error response echoes it"(String call, String field) {
         given: "a secret that changes when form-encoded, echoed encoded in both error fields"
         def secret = "a+b/c="
