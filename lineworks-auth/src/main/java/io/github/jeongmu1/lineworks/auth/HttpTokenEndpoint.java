@@ -9,7 +9,9 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.time.DateTimeException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -200,7 +202,14 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         Set<String> scopes = json.get("scope") instanceof String value
                 ? grantedScopes(splitScopes(value), requestedScopes)
                 : requestedScopes;
-        AccessToken token = new AccessToken(accessToken, scopes, clock.instant().plusSeconds(expiresIn));
+        Instant expiresAt;
+        try {
+            expiresAt = clock.instant().plusSeconds(expiresIn);
+        } catch (ArithmeticException | DateTimeException e) {
+            // A positive expires_in can still be too large for an Instant.
+            throw malformed(response, "invalid expires_in");
+        }
+        AccessToken token = new AccessToken(accessToken, scopes, expiresAt);
         return new IssuedToken(token, refreshToken);
     }
 

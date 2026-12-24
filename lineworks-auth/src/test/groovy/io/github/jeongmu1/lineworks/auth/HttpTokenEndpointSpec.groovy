@@ -355,6 +355,8 @@ class HttpTokenEndpointSpec extends Specification {
         '{"access_token":"secret-at"}'                  | "missing expires_in"        | "missing expires_in"
         '{"access_token":"secret-at","expires_in":"x"}' | "invalid expires_in"        | "non-numeric expires_in"
         '{"access_token":"secret-at","expires_in":0}'   | "invalid expires_in"        | "zero expires_in"
+        '{"access_token":"secret-at","expires_in":9223372036854775807}' | "invalid expires_in" | "overflowing expires_in"
+        '{"access_token":"secret-at","expires_in":32000000000000000}'   | "invalid expires_in" | "expires_in past Instant.MAX"
     }
 
     // Step 4: error response
