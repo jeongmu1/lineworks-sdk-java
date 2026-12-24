@@ -7,6 +7,11 @@ import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
@@ -470,6 +475,108 @@ class LineWorksTokenManagerSpec extends Specification {
         then:
         1 * endpoint.issue({ isJwt(it) }, ["bot"] as Set) >> reissued
         token == reissued.token()
+    }
+
+    def "issues only once when #threads threads ask for the first token at the same time"(int threads) {
+        given:
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def issueCalls = new AtomicInteger()
+        List<Thread> callers = Collections.synchronizedList(new ArrayList<Thread>())
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    issueCalls.incrementAndGet()
+                    // Hold the request until every other caller is parked, so they all overlap with it.
+                    awaitParked(callers.findAll { it != Thread.currentThread() })
+                    first
+                },
+                refresh: { String refreshToken, Set<String> requested -> throw new IllegalStateException("unexpected refresh") }
+        ] as TokenEndpoint
+        def manager = create([endpoint: endpoint, clock: CLOCK])
+
+        when:
+        def tokens = runTogether(threads) {
+            callers << Thread.currentThread()
+        } { manager.getToken() }
+
+        then:
+        issueCalls.get() == 1
+        tokens.every { it == first.token() }
+
+        where:
+        threads | _
+        2       | _
+        8       | _
+    }
+
+    def "only one of #threads threads refreshes while the others keep the usable token without waiting"(int threads) {
+        given:
+        def clock = new MutableClock(NOW)
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def refreshed = issued("at-2", "rt-2", NOW + Duration.ofMinutes(56) + Duration.ofHours(1))
+        def refreshCalls = new AtomicInteger()
+        def othersReturned = new CountDownLatch(threads - 1)
+        boolean othersReturnedDuringRefresh = false
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested -> first },
+                refresh: { String refreshToken, Set<String> requested ->
+                    refreshCalls.incrementAndGet()
+                    // The other callers must get the cached token while this request is still running.
+                    othersReturnedDuringRefresh = othersReturned.await(5, TimeUnit.SECONDS)
+                    refreshed
+                }
+        ] as TokenEndpoint
+        def manager = create([endpoint: endpoint, clock: clock])
+        manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(56)
+
+        when:
+        def tokens = runTogether(threads, {}) {
+            def token = manager.getToken()
+            if (token == first.token()) othersReturned.countDown()
+            token
+        }
+
+        then:
+        refreshCalls.get() == 1
+        othersReturnedDuringRefresh
+        tokens.count { it == first.token() } == threads - 1
+        tokens.count { it == refreshed.token() } == 1
+
+        where:
+        threads | _
+        2       | _
+        8       | _
+    }
+
+    /** Starts {@code threads} callers at once and returns their results; {@code register} runs before the start. */
+    static List runTogether(int threads, Closure register, Closure call) {
+        def pool = Executors.newFixedThreadPool(threads)
+        def ready = new CountDownLatch(threads)
+        def start = new CountDownLatch(1)
+        try {
+            def futures = (1..threads).collect {
+                pool.submit({
+                    register()
+                    ready.countDown()
+                    start.await()
+                    call()
+                } as Callable)
+            }
+            assert ready.await(5, TimeUnit.SECONDS)
+            start.countDown()
+            futures.collect { it.get(5, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    /** Waits until every thread is parked (for example on the manager's lock), up to 5 seconds. */
+    static void awaitParked(Collection<Thread> threads) {
+        def deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            if (threads.every { it.state in [Thread.State.WAITING, Thread.State.TIMED_WAITING, Thread.State.BLOCKED] }) return
+            Thread.sleep(10)
+        }
     }
 
     static boolean isJwt(String value) {
