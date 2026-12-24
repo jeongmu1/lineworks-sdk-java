@@ -415,6 +415,27 @@ class HttpTokenEndpointSpec extends Specification {
         "refresh" | "previously granted"
     }
 
+    def "#call masks secrets that the response repeats as scopes in the warning"(String call) {
+        given: "a response that repeats the client secret, the sent value and its own tokens as scopes"
+        respond(200, '{"access_token":"at-secret","refresh_token":"rt-secret","expires_in":"3600",'
+                + '"scope":"bot client-secret ' + sent + ' at-secret rt-secret"}')
+
+        when:
+        def issued = exchange(endpoint(), call, ["bot"] as Set)
+
+        then: "the token keeps the scopes as granted"
+        issued.token().scopes() == ["bot", "client-secret", sent, "at-secret", "rt-secret"] as Set
+
+        and: "the warning shows none of them"
+        warnings.size() == 1
+        warnings[0] == "Granted scopes [***, bot, ***, ***, ***] differ from " + basis + " scopes [bot]"
+
+        where:
+        call      | sent  | basis
+        "issue"   | "jwt" | "requested"
+        "refresh" | "rt"  | "previously granted"
+    }
+
     def "#call does not warn when the granted scopes match in a different order"(String call) {
         given:
         respond(200, '{"access_token":"at","expires_in":"3600","scope":"user.read bot"}')

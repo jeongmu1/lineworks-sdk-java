@@ -14,7 +14,9 @@ import java.time.Clock;
 import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -205,7 +207,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         if (response.statusCode() / 100 != 2) {
             throw toException(response, form);
         }
-        return toIssuedToken(response, expectedScopes, expectedBasis, requestedAt);
+        return toIssuedToken(response, form, expectedScopes, expectedBasis, requestedAt);
     }
 
     private HttpResponse<String> send(Map<String, String> form) {
@@ -258,7 +260,11 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     }
 
     private IssuedToken toIssuedToken(
-            HttpResponse<String> response, Set<String> expectedScopes, String expectedBasis, Instant requestedAt) {
+            HttpResponse<String> response,
+            Map<String, String> form,
+            Set<String> expectedScopes,
+            String expectedBasis,
+            Instant requestedAt) {
         if (response.body() == null) {
             throw malformed(response, "body exceeds " + MAX_RESPONSE_BYTES + " bytes");
         }
@@ -275,9 +281,16 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         // A blank refresh_token is treated like an absent one: the caller keeps its current refresh token.
         String refreshToken = json.get("refresh_token") instanceof String value && !value.isBlank() ? value : null;
         // A blank scope is treated like an absent one: the token keeps the expected scopes.
-        Set<String> scopes = json.get("scope") instanceof String value && !value.isBlank()
-                ? grantedScopes(splitScopes(value), expectedScopes, expectedBasis)
-                : expectedScopes;
+        Set<String> scopes;
+        if (json.get("scope") instanceof String value && !value.isBlank()) {
+            // The response is untrusted: mask anything in it that matches a secret before it reaches the log.
+            List<String> secrets = new ArrayList<>(secretsOf(form));
+            secrets.add(accessToken);
+            secrets.add(refreshToken);
+            scopes = grantedScopes(splitScopes(value), expectedScopes, expectedBasis, secrets);
+        } else {
+            scopes = expectedScopes;
+        }
         Instant expiresAt;
         try {
             expiresAt = requestedAt.plusSeconds(expiresIn);
@@ -304,15 +317,20 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         throw malformed(response, "invalid expires_in");
     }
 
-    /** Trusts the server's scopes, but warns when they differ from the expected ones. */
-    private static Set<String> grantedScopes(Set<String> granted, Set<String> expected, String expectedBasis) {
+    /**
+     * Trusts the server's scopes, but warns when they differ from the expected ones. The warning masks
+     * {@code secrets} in both sets: the server may repeat a secret as a scope, and earlier granted scopes come from
+     * the server too.
+     */
+    private static Set<String> grantedScopes(
+            Set<String> granted, Set<String> expected, String expectedBasis, Collection<String> secrets) {
         if (!granted.equals(expected)) {
             LOGGER.log(
                     System.Logger.Level.WARNING,
                     "Granted scopes {0} differ from {1} scopes {2}",
-                    new TreeSet<>(granted),
+                    mask(new TreeSet<>(granted).toString(), secrets),
                     expectedBasis,
-                    new TreeSet<>(expected));
+                    mask(new TreeSet<>(expected).toString(), secrets));
         }
         return granted;
     }
@@ -336,19 +354,25 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         }
         String error = json.get("error") instanceof String value ? value : null;
         String description = json.get("error_description") instanceof String value ? value : null;
-        return new LineWorksAuthException(response.statusCode(), mask(error, form), mask(description, form));
+        List<String> secrets = secretsOf(form);
+        return new LineWorksAuthException(response.statusCode(), mask(error, secrets), mask(description, secrets));
+    }
+
+    /** The secret values this request sent; an absent field gives {@code null}, which {@link #mask} skips. */
+    private static List<String> secretsOf(Map<String, String> form) {
+        return SECRET_FIELDS.stream().map(form::get).toList();
     }
 
     /**
-     * Replaces every secret this request sent with {@code ***}: the server may repeat a rejected value in its error
-     * text, raw or form-encoded as it was sent, which would otherwise reach the exception message and the logs.
+     * Replaces every secret with {@code ***}: the server may repeat a value in its response, raw or form-encoded as
+     * it was sent, which would otherwise reach the exception message and the logs. {@code null} or empty secrets are
+     * skipped.
      */
-    private static String mask(String text, Map<String, String> form) {
+    private static String mask(String text, Collection<String> values) {
         if (text == null) return null;
         // Longest first: masking a shorter value first could break up a longer one that contains it, such as a
         // refresh token that contains the client secret or the encoded form of a value, and leave its other parts.
-        List<String> secrets = SECRET_FIELDS.stream()
-                .map(form::get)
+        List<String> secrets = values.stream()
                 .filter(value -> value != null && !value.isEmpty())
                 .flatMap(value -> Stream.of(value, URLEncoder.encode(value, StandardCharsets.UTF_8)))
                 .distinct()
