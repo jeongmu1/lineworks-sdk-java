@@ -111,7 +111,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             if (isFresh(latest)) return latest.issued().token();
 
             IssuedToken previous = latest == null ? null : latest.issued();
-            IssuedToken renewed = renew(previous, isUsable(latest));
+            IssuedToken renewed = renew(previous);
             // renew() hands back the cached token when every renewal failed; nothing new to store or check.
             if (renewed == previous) return previous.token();
 
@@ -169,7 +169,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     }
 
     // Called only while holding the lock. Does not store the result; the caller does.
-    private IssuedToken renew(final IssuedToken previous, final boolean previousUsable) {
+    private IssuedToken renew(final IssuedToken previous) {
         if (previous == null || previous.refreshToken() == null) {
             return endpoint.issue(jwtSigner.sign(), scopes);
         }
@@ -186,7 +186,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
                 return endpoint.issue(jwtSigner.sign(), scopes);
             } catch (LineWorksAuthException issuingException) {
                 issuingException.addSuppressed(refreshingException);
-                if (!previousUsable) throw issuingException;
+                // Recheck against the current clock: both failed requests may have used up the safety margin.
+                // The lock is held, so state still holds the token passed in as previous.
+                if (!isUsable(state)) throw issuingException;
 
                 LOGGER.log(
                         Level.WARNING,

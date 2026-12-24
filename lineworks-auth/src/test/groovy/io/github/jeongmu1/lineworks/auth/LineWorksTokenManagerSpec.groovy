@@ -346,6 +346,46 @@ class LineWorksTokenManagerSpec extends Specification {
         Duration.ofMinutes(61)                 | "already expired"
     }
 
+    def "throws when the cached token stops being usable while the refresh and the reissue fail (#description)"(
+            Duration perRequest, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshFailure = new LineWorksAuthException(401, "unauthorized_client", "Failed to get access token from request.")
+        def issueFailure = new LineWorksAuthException("Token request could not be sent", null)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "1 second before the safety margin, both renewals fail and each one takes time"
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(29)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> {
+            clock.instant = clock.instant() + perRequest
+            throw refreshFailure
+        }
+
+        then:
+        1 * endpoint.issue(_, _) >> {
+            clock.instant = clock.instant() + perRequest
+            throw issueFailure
+        }
+        def e = thrown(LineWorksAuthException)
+        e.is(issueFailure)
+        e.suppressed.toList() == [refreshFailure]
+
+        where:
+        perRequest              | description
+        Duration.ofSeconds(10)  | "ends inside the safety margin"
+        Duration.ofSeconds(20)  | "ends past expiry"
+    }
+
     def "warns with both causes and without the margin warning when it returns the cached token"() {
         given:
         def clock = new MutableClock(NOW)
