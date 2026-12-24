@@ -209,10 +209,16 @@ final class HttpTokenEndpoint implements TokenEndpoint {
                 .POST(HttpRequest.BodyPublishers.ofString(encode(form)))
                 .build();
         // HttpRequest.timeout() stops at the response headers; the deadline on get() also covers the body.
-        CompletableFuture<HttpResponse<String>> future = httpClient.sendAsync(
-                request,
-                info -> new LimitedBodySubscriber(
-                        info.headers().firstValueAsLong("Content-Length").orElse(-1)));
+        CompletableFuture<HttpResponse<String>> future;
+        try {
+            future = httpClient.sendAsync(
+                    request,
+                    info -> new LimitedBodySubscriber(
+                            info.headers().firstValueAsLong("Content-Length").orElse(-1)));
+        } catch (RuntimeException e) {
+            // A supplied client may throw instead of returning a failed future, e.g. when its executor rejects.
+            throw toSendException(e);
+        }
         try {
             return future.get(requestTimeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {

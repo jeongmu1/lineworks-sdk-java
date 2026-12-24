@@ -14,6 +14,7 @@ import java.time.ZoneOffset
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.logging.Handler
 import java.util.logging.Level
@@ -614,6 +615,21 @@ class HttpTokenEndpointSpec extends Specification {
         e.cause.is(failure)
     }
 
+    def "wraps a runtime failure the client throws before returning a future"() {
+        given: "a client whose executor rejects the exchange, so sendAsync throws instead of returning a future"
+        def failure = new RejectedExecutionException("executor is shut down")
+
+        when:
+        create(httpClient: new FailingHttpClient(failure, true)).refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 0
+        e.error == null
+        e.message == "Token request failed"
+        e.cause.is(failure)
+    }
+
     def "times out after the request timeout"() {
         given:
         respond(200, OK_BODY, Duration.ofSeconds(1))
@@ -712,22 +728,34 @@ class HttpTokenEndpointSpec extends Specification {
     }
 
     /**
-     * A client whose every exchange completes with the given failure. A Groovy map coercion cannot stand in here:
-     * its proxy is defined in the java.net.http class loader, which cannot see Groovy.
+     * A client whose every exchange fails with the given failure: as a failed future, or thrown from
+     * {@code sendAsync} itself when {@code thrown} is set. A Groovy map coercion cannot stand in here: its proxy is
+     * defined in the java.net.http class loader, which cannot see Groovy.
      */
     static class FailingHttpClient extends HttpClient {
         final Throwable failure
+        final boolean thrown
 
-        FailingHttpClient(Throwable failure) { this.failure = failure }
+        FailingHttpClient(Throwable failure, boolean thrown = false) {
+            this.failure = failure
+            this.thrown = thrown
+        }
 
         @Override
         <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
-            CompletableFuture.failedFuture(failure)
+            fail()
         }
 
         @Override
         <T> CompletableFuture<HttpResponse<T>> sendAsync(
                 HttpRequest request, HttpResponse.BodyHandler<T> handler, HttpResponse.PushPromiseHandler<T> push) {
+            fail()
+        }
+
+        private <T> CompletableFuture<T> fail() {
+            if (thrown) {
+                throw failure
+            }
             CompletableFuture.failedFuture(failure)
         }
 
