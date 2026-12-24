@@ -16,10 +16,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     private static final System.Logger LOGGER = System.getLogger(LineWorksTokenManager.class.getName());
 
     private final ReentrantLock lock = new ReentrantLock();
-    // IssuedToken and AccessToken are immutable; writes happen only under lock,
+    // TokenState is immutable; writes happen only under lock,
     // so a volatile reference is enough for safe publication to lock-free readers.
     @SuppressWarnings("java:S3077")
-    private volatile IssuedToken currentIssuedToken;
+    private volatile TokenState state;
 
     private boolean marginWarned;
 
@@ -71,24 +71,25 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     @Override
     public AccessToken getToken() {
-        IssuedToken current = currentIssuedToken;
-        if (isFresh(current)) return current.token();
+        TokenState current = state;
+        if (isFresh(current)) return current.issued().token();
 
         if (isUsable(current)) {
-            if (!lock.tryLock()) return current.token();
+            if (!lock.tryLock()) return current.issued().token();
         } else {
             lock.lock();
         }
         try {
-            IssuedToken latest = currentIssuedToken;
-            if (isFresh(latest)) return latest.token();
+            TokenState latest = state;
+            if (isFresh(latest)) return latest.issued().token();
 
-            IssuedToken renewed = renew(latest);
+            IssuedToken previous = latest == null ? null : latest.issued();
+            IssuedToken renewed = renew(previous, isUsable(latest));
             // renew() hands back the cached token when every renewal failed; nothing new to store or check.
-            if (renewed == latest) return latest.token();
+            if (renewed == previous) return previous.token();
 
             warnIfMarginTooLong(renewed.token());
-            currentIssuedToken = renewed;
+            state = new TokenState(renewed, false);
             return renewed.token();
         } finally {
             lock.unlock();
@@ -96,14 +97,32 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     }
 
     @Override
-    public void invalidate(AccessToken rejectedToken) {}
+    public void invalidate(AccessToken rejectedToken) {
+        lock.lock();
+        try {
+            TokenState current = state;
+            // Ignore a token that was already replaced: another thread may have renewed it in the meantime.
+            if (current == null
+                    || current.invalidated()
+                    || !current.issued().token().equals(rejectedToken)) return;
 
-    private boolean isFresh(IssuedToken issued) {
-        return issued != null && !issued.token().isExpired(clock.instant().plus(margin));
+            // Drop only the access token; the refresh token stays valid and is used for the next renewal.
+            state = new TokenState(current.issued(), true);
+        } finally {
+            lock.unlock();
+        }
     }
 
-    private boolean isUsable(IssuedToken issued) {
-        return issued != null && !issued.token().isExpired(clock.instant().plus(safetyMargin));
+    private boolean isFresh(TokenState s) {
+        return s != null
+                && !s.invalidated()
+                && !s.issued().token().isExpired(clock.instant().plus(margin));
+    }
+
+    private boolean isUsable(TokenState s) {
+        return s != null
+                && !s.invalidated()
+                && !s.issued().token().isExpired(clock.instant().plus(safetyMargin));
     }
 
     // Called only while holding the lock.
@@ -123,7 +142,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     }
 
     // Called only while holding the lock. Does not store the result; the caller does.
-    private IssuedToken renew(final IssuedToken previous) {
+    private IssuedToken renew(final IssuedToken previous, final boolean previousUsable) {
         if (previous == null || previous.refreshToken() == null) {
             return endpoint.issue(jwtSigner.sign(), scopes);
         }
@@ -140,7 +159,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
                 return endpoint.issue(jwtSigner.sign(), scopes);
             } catch (LineWorksAuthException issuingException) {
                 issuingException.addSuppressed(refreshingException);
-                if (!isUsable(previous)) throw issuingException;
+                if (!previousUsable) throw issuingException;
 
                 LOGGER.log(
                         Level.WARNING,
@@ -151,6 +170,14 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             }
         }
     }
+
+    /**
+     * The cached token and whether its access token was rejected by the API.
+     *
+     * @param issued the last issued token; its refresh token stays usable after invalidation
+     * @param invalidated whether {@link #invalidate(AccessToken)} rejected the access token
+     */
+    private record TokenState(IssuedToken issued, boolean invalidated) {}
 
     /** Builder for {@link LineWorksTokenManager}. */
     public static final class Builder {

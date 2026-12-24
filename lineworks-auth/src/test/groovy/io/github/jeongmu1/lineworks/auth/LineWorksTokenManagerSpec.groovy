@@ -312,6 +312,59 @@ class LineWorksTokenManagerSpec extends Specification {
         !warnings[0].message.contains("margin")
     }
 
+    def "refreshes with the kept refresh token after the current token is invalidated"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshed = issued("at-2", "rt-2", NOW + Duration.ofMinutes(10) + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        def rejected = manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the API rejects the still fresh token"
+        clock.instant = NOW + Duration.ofMinutes(10)
+        manager.invalidate(rejected)
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> refreshed
+        0 * endpoint.issue(_, _)
+        token == refreshed.token()
+    }
+
+    def "does not fall back to the invalidated token when every renewal fails"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshFailure = new LineWorksAuthException(401, "unauthorized_client", "Failed to get access token from request.")
+        def issueFailure = new LineWorksAuthException("Token request could not be sent", null)
+
+        when: "the first call issues a token"
+        def rejected = manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the API rejects the token and both renewals fail"
+        clock.instant = NOW + Duration.ofMinutes(10)
+        manager.invalidate(rejected)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw refreshFailure }
+
+        then:
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        def e = thrown(LineWorksAuthException)
+        e.is(issueFailure)
+        e.suppressed.toList() == [refreshFailure]
+    }
+
     def "next refresh uses #expected when the refresh response #description"(
             String returned, String expected, String description) {
         given:
