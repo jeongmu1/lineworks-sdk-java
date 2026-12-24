@@ -1,6 +1,7 @@
 package io.github.jeongmu1.lineworks.auth
 
 import spock.lang.Specification
+import spock.util.time.MutableClock
 
 import java.time.Clock
 import java.time.Duration
@@ -89,6 +90,64 @@ class LineWorksTokenManagerSpec extends Specification {
         Duration.ofSeconds(10) | Duration.ofSeconds(11) | "greater"
         Duration.ofSeconds(10) | Duration.ofSeconds(10) | "same"
     }
+
+    def "issues a token with a signed JWT on the first call"() {
+        given:
+        def issued = new IssuedToken(new AccessToken("at-1", ["bot"] as Set, NOW + Duration.ofHours(1)), "rt-1")
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK])
+
+        when:
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.issue({ isJwt(it) }, ["bot"] as Set) >> issued
+        0 * endpoint.refresh(_, _)
+        token == issued.token()
+    }
+
+    def "next refresh uses #expected when the refresh response #description"(
+            String returned, String expected, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", clock.instant() + Duration.ofHours(1))
+
+        when: "the token enters the margin"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> issued("at-2", returned, clock.instant() + Duration.ofHours(1))
+
+        when: "the refreshed token enters the margin"
+        clock.instant = NOW + Duration.ofMinutes(112)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh(expected, _) >> issued("at-3", null, clock.instant() + Duration.ofHours(1))
+        0 * endpoint.issue(_, _)
+
+        where:
+        returned | expected | description
+        null     | "rt-1"   | "omits refresh_token"
+        "rt-2"   | "rt-2"   | "has a new refresh_token"
+    }
+
+    static boolean isJwt(String value) {
+        value.split(/\./).length == 3
+    }
+
+    static IssuedToken issued(String accessToken, String refreshToken, Instant expiresAt) {
+        new IssuedToken(new AccessToken(accessToken, ["bot"] as Set, expiresAt), refreshToken)
+    }
+
 
     static LineWorksTokenManager create(Map overrides = [:]) {
         def args = DEFAULTS + overrides

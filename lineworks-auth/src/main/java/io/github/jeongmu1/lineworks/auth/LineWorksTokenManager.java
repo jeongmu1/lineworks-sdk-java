@@ -82,7 +82,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             IssuedToken latest = currentIssuedToken;
             if (isFresh(latest)) return latest.token();
 
-            IssuedToken renewed = renew();
+            IssuedToken renewed = renew(latest);
             warnIfMarginTooLong(renewed.token());
             currentIssuedToken = renewed;
             return renewed.token();
@@ -118,8 +118,17 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         }
     }
 
-    private IssuedToken renew() {
-        return null;
+    // Called only while holding the lock. Does not store the result; the caller does.
+    private IssuedToken renew(final IssuedToken previous) {
+        if (previous == null || previous.refreshToken() == null) {
+            return endpoint.issue(jwtSigner.sign(), scopes);
+        }
+
+        IssuedToken refreshed = endpoint.refresh(previous.refreshToken(), scopes);
+        if (refreshed.refreshToken() != null) return refreshed;
+
+        // Without rotation the server omits refresh_token; keep using the previous one.
+        return new IssuedToken(refreshed.token(), previous.refreshToken());
     }
 
     /** Builder for {@link LineWorksTokenManager}. */
