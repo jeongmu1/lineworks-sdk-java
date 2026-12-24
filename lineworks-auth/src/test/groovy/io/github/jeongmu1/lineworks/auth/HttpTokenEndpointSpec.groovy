@@ -265,12 +265,20 @@ class HttpTokenEndpointSpec extends Specification {
         '3600'    | "number"
     }
 
-    def "refresh token is null when the response omits it"() {
+    def "refresh token is null when the response #description"(String refreshToken, String description) {
         given:
-        respond(200, '{"access_token":"at","scope":"bot","expires_in":"3600"}')
+        def field = refreshToken == null ? '' : ',"refresh_token":' + refreshToken
+        respond(200, '{"access_token":"at","scope":"bot","expires_in":"3600"' + field + '}')
 
         expect:
         endpoint().refresh("rt", SCOPES).refreshToken() == null
+
+        where:
+        refreshToken | description
+        null         | "omits it"
+        '""'         | "sends it empty"
+        '"  "'       | "sends it blank"
+        '123'        | "sends a non-string"
     }
 
     def "splits a space-separated scope"() {

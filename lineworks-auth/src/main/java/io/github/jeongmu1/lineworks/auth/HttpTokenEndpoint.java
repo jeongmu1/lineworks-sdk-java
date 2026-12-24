@@ -149,7 +149,8 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             throw malformed(response, "missing access_token");
         }
         long expiresIn = expiresIn(response, json.get("expires_in"));
-        String refreshToken = json.get("refresh_token") instanceof String value ? value : null;
+        // A blank refresh_token is treated like an absent one: the caller keeps its current refresh token.
+        String refreshToken = json.get("refresh_token") instanceof String value && !value.isBlank() ? value : null;
         Set<String> scopes = json.get("scope") instanceof String value
                 ? grantedScopes(splitScopes(value), requestedScopes)
                 : requestedScopes;

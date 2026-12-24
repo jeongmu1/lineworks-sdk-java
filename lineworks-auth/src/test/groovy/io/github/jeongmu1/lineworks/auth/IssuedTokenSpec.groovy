@@ -24,9 +24,13 @@ class IssuedTokenSpec extends Specification {
         new IssuedToken(TOKEN, null).refreshToken() == null
     }
 
-    def "turns blank refreshToken (#description) into null"(String value, String description) {
-        expect:
-        new IssuedToken(TOKEN, value).refreshToken() == null
+    def "rejects blank refreshToken (#description)"(String value, String description) {
+        when:
+        new IssuedToken(TOKEN, value)
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "refreshToken must not be blank"
 
         where:
         value | description
