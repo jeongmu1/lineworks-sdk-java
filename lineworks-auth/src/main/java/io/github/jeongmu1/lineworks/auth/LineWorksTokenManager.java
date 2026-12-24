@@ -1,5 +1,6 @@
 package io.github.jeongmu1.lineworks.auth;
 
+import java.lang.System.Logger.Level;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
@@ -83,6 +84,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             if (isFresh(latest)) return latest.token();
 
             IssuedToken renewed = renew(latest);
+            // renew() hands back the cached token when every renewal failed; nothing new to store or check.
+            if (renewed == latest) return latest.token();
+
             warnIfMarginTooLong(renewed.token());
             currentIssuedToken = renewed;
             return renewed.token();
@@ -109,7 +113,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         Duration lifetime = Duration.between(clock.instant(), token.expiresAt());
         if (margin.compareTo(lifetime) >= 0) {
             LOGGER.log(
-                    System.Logger.Level.WARNING,
+                    Level.WARNING,
                     "Refresh margin {0} is not shorter than the token lifetime {1}; the token will be renewed on every"
                             + " call",
                     margin,
@@ -129,9 +133,22 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             if (refreshed.refreshToken() != null) return refreshed;
             // Without rotation the server omits refresh_token; keep using the previous one.
             return new IssuedToken(refreshed.token(), previous.refreshToken());
-        } catch (LineWorksAuthException e) {
-            LOGGER.log(System.Logger.Level.DEBUG, "Token refresh failed; issuing a new token with a JWT", e);
-            return endpoint.issue(jwtSigner.sign(), scopes);
+        } catch (LineWorksAuthException refreshingException) {
+            LOGGER.log(Level.DEBUG, "Token refresh failed; issuing a new token with a JWT", refreshingException);
+
+            try {
+                return endpoint.issue(jwtSigner.sign(), scopes);
+            } catch (LineWorksAuthException issuingException) {
+                issuingException.addSuppressed(refreshingException);
+                if (!isUsable(previous)) throw issuingException;
+
+                LOGGER.log(
+                        Level.WARNING,
+                        () -> "Token refresh and reissue both failed; returning the cached token that expires at "
+                                + previous.token().expiresAt(),
+                        issuingException);
+                return previous;
+            }
         }
     }
 

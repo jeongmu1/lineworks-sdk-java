@@ -7,6 +7,10 @@ import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.logging.Handler
+import java.util.logging.Level
+import java.util.logging.LogRecord
+import java.util.logging.Logger
 
 class LineWorksTokenManagerSpec extends Specification {
 
@@ -15,6 +19,30 @@ class LineWorksTokenManagerSpec extends Specification {
 
     static final Map DEFAULTS = [credentials: TestKeys.credentials(),
                                  scopes     : ["bot"] as Set]
+
+    static final Logger JUL_LOGGER = Logger.getLogger(LineWorksTokenManager.name)
+
+    List<LogRecord> warnings = []
+    Handler warningHandler = new Handler() {
+        @Override
+        void publish(LogRecord record) {
+            if (record.level == Level.WARNING) warnings << record
+        }
+
+        @Override
+        void flush() {}
+
+        @Override
+        void close() {}
+    }
+
+    def setup() {
+        JUL_LOGGER.addHandler(warningHandler)
+    }
+
+    def cleanup() {
+        JUL_LOGGER.removeHandler(warningHandler)
+    }
 
     def "builds with only the required values"() {
         when:
@@ -128,10 +156,10 @@ class LineWorksTokenManagerSpec extends Specification {
         token == first.token()
 
         where:
-        elapsed                                          | description
-        Duration.ZERO                                    | "right away"
-        Duration.ofMinutes(10)                           | "10 minutes later"
-        Duration.ofMinutes(55).minusSeconds(1)           | "1 second before the margin"
+        elapsed                                | description
+        Duration.ZERO                          | "right away"
+        Duration.ofMinutes(10)                 | "10 minutes later"
+        Duration.ofMinutes(55).minusSeconds(1) | "1 second before the margin"
     }
 
     def "refreshes and returns the new token when the cached one is #description"(Duration elapsed, String description) {
@@ -157,11 +185,11 @@ class LineWorksTokenManagerSpec extends Specification {
         token == refreshed.token()
 
         where:
-        elapsed                                   | description
-        Duration.ofMinutes(55)                    | "exactly at the margin"
-        Duration.ofMinutes(58)                    | "inside the margin"
-        Duration.ofMinutes(59).plusSeconds(45)    | "inside the safety margin"
-        Duration.ofMinutes(61)                    | "already expired"
+        elapsed                                | description
+        Duration.ofMinutes(55)                 | "exactly at the margin"
+        Duration.ofMinutes(58)                 | "inside the margin"
+        Duration.ofMinutes(59).plusSeconds(45) | "inside the safety margin"
+        Duration.ofMinutes(61)                 | "already expired"
     }
 
     def "propagates the failure of the first issue and retries on the next call"() {
@@ -187,6 +215,101 @@ class LineWorksTokenManagerSpec extends Specification {
         1 * endpoint.issue(_, _) >> recovered
         0 * endpoint.refresh(_, _)
         token == recovered.token()
+    }
+
+    def "returns the cached token when the refresh and the reissue both fail while it is usable (#description)"(
+            Duration elapsed, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, both the refresh and the reissue fail"
+        clock.instant = NOW + elapsed
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> {
+            throw new LineWorksAuthException(401, "unauthorized_client", "Failed to get access token from request.")
+        }
+
+        then:
+        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException("Token request could not be sent", null) }
+        noExceptionThrown()
+        token == first.token()
+
+        where:
+        elapsed                                | description
+        Duration.ofMinutes(56)                 | "4 minutes left"
+        Duration.ofMinutes(59).plusSeconds(29) | "1 second before the safety margin"
+    }
+
+    def "throws when the refresh and the reissue both fail and the cached token is #description"(
+            Duration elapsed, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshFailure = new LineWorksAuthException(401, "unauthorized_client", "Failed to get access token from request.")
+        def issueFailure = new LineWorksAuthException("Token request could not be sent", null)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "both renewals fail after the token stopped being usable"
+        clock.instant = NOW + elapsed
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw refreshFailure }
+
+        then:
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        def e = thrown(LineWorksAuthException)
+        e.is(issueFailure)
+        e.suppressed.toList() == [refreshFailure]
+
+        where:
+        elapsed                                | description
+        Duration.ofMinutes(59).plusSeconds(30) | "exactly at the safety margin"
+        Duration.ofMinutes(61)                 | "already expired"
+    }
+
+    def "warns with both causes and without the margin warning when it returns the cached token"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshFailure = new LineWorksAuthException(401, "unauthorized_client", "Failed to get access token from request.")
+        def issueFailure = new LineWorksAuthException("Token request could not be sent", null)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "inside the margin, both renewals fail"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh(_, _) >> { throw refreshFailure }
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        warnings.size() == 1
+        warnings[0].thrown.is(issueFailure)
+        warnings[0].thrown.suppressed.toList() == [refreshFailure]
+        !warnings[0].message.contains("margin")
     }
 
     def "next refresh uses #expected when the refresh response #description"(
