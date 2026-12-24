@@ -164,6 +164,31 @@ class LineWorksTokenManagerSpec extends Specification {
         Duration.ofMinutes(61)                    | "already expired"
     }
 
+    def "propagates the failure of the first issue and retries on the next call"() {
+        given:
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK])
+        def failure = new LineWorksAuthException(400, "invalid_request", "client_id or client_secret is not valid.")
+        def recovered = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the first issue fails"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> { throw failure }
+        0 * endpoint.refresh(_, _)
+        def e = thrown(LineWorksAuthException)
+        e.is(failure)
+
+        when: "the next call tries again"
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> recovered
+        0 * endpoint.refresh(_, _)
+        token == recovered.token()
+    }
+
     def "next refresh uses #expected when the refresh response #description"(
             String returned, String expected, String description) {
         given:
