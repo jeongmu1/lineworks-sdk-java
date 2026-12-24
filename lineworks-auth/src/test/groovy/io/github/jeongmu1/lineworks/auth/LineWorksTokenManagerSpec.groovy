@@ -365,6 +365,52 @@ class LineWorksTokenManagerSpec extends Specification {
         e.suppressed.toList() == [refreshFailure]
     }
 
+    def "ignores the invalidation of a token that was already replaced"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def replacement = issued("at-2", "rt-1", NOW + Duration.ofMinutes(56) + Duration.ofHours(1))
+
+        when: "a caller gets the first token"
+        def stale = manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "another caller renews it inside the margin"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> replacement
+
+        when: "the first caller's request with the old token comes back 401 after the renewal"
+        manager.invalidate(stale)
+        def token = manager.getToken()
+
+        then:
+        0 * endpoint._
+        token == replacement.token()
+    }
+
+    def "ignores an invalidation before any token was issued"() {
+        given:
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when:
+        manager.invalidate(first.token())
+        def token = manager.getToken()
+
+        then:
+        noExceptionThrown()
+        1 * endpoint.issue(_, _) >> first
+        0 * endpoint.refresh(_, _)
+        token == first.token()
+    }
+
     def "next refresh uses #expected when the refresh response #description"(
             String returned, String expected, String description) {
         given:
