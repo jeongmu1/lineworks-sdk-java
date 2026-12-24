@@ -10,12 +10,14 @@ import java.nio.charset.StandardCharsets
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
@@ -323,6 +325,24 @@ class HttpTokenEndpointSpec extends Specification {
         expiresIn | description
         '"3600"'  | "string"
         '3600'    | "number"
+    }
+
+    def "counts the expiry from when the request is sent, not from when the response arrives"() {
+        given: "a clock that moves 5 seconds forward while the server handles the request"
+        def now = new AtomicReference<Instant>(NOW)
+        def clock = new Clock() {
+            @Override ZoneId getZone() { ZoneOffset.UTC }
+            @Override Clock withZone(ZoneId zone) { this }
+            @Override Instant instant() { now.get() }
+        }
+        respond(200, OK_BODY, Duration.ZERO) { now.set(NOW.plusSeconds(5)) }
+
+        when:
+        def issued = create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock)
+                .issue("jwt", ["bot"] as Set)
+
+        then:
+        issued.token().expiresAt() == NOW.plusSeconds(3600)
     }
 
     def "refresh token is null when the response #description"(String refreshToken, String description) {
@@ -697,10 +717,11 @@ class HttpTokenEndpointSpec extends Specification {
     }
 
     /** Starts a server that records the request and answers with the given status and body after {@code delay}. */
-    void respond(int status, String body, Duration delay = Duration.ZERO) {
+    void respond(int status, String body, Duration delay = Duration.ZERO, Closure onRequest = {}) {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/token") { HttpExchange exchange ->
             Thread.sleep(delay.toMillis())
+            onRequest()
             received.method = exchange.requestMethod
             received.contentType = exchange.requestHeaders.getFirst("Content-Type")
             received.body = new String(exchange.requestBody.readAllBytes(), StandardCharsets.UTF_8)

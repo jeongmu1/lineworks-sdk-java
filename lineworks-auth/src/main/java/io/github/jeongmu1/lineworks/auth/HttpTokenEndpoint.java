@@ -86,7 +86,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      * @param uri the token endpoint URI
      * @param connectTimeout the maximum time to establish a connection
      * @param requestTimeout the maximum time to wait for a response
-     * @param clock the clock used to compute the token expiry
+     * @param clock the clock used to compute the token expiry, counted from when the request is sent
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
      * @throws IllegalArgumentException if {@code uri} is not an absolute https URI or an http URI to a loopback
@@ -113,7 +113,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      * @param uri the token endpoint URI
      * @param httpClient the HTTP client; its own connect timeout applies, and it must not follow redirects
      * @param requestTimeout the maximum time to wait for a response
-     * @param clock the clock used to compute the token expiry
+     * @param clock the clock used to compute the token expiry, counted from when the request is sent
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
      * @throws IllegalArgumentException if {@code uri} is not an absolute https URI or an http URI to a loopback
@@ -195,11 +195,13 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     }
 
     private IssuedToken exchange(Map<String, String> form, Set<String> requestedScopes) {
+        // expires_in counts from when the server generated the response, which is after this instant.
+        Instant requestedAt = clock.instant();
         HttpResponse<String> response = send(form);
         if (response.statusCode() / 100 != 2) {
             throw toException(response, form);
         }
-        return toIssuedToken(response, requestedScopes);
+        return toIssuedToken(response, requestedScopes, requestedAt);
     }
 
     private HttpResponse<String> send(Map<String, String> form) {
@@ -251,7 +253,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         return new LineWorksAuthException("Token request failed", cause);
     }
 
-    private IssuedToken toIssuedToken(HttpResponse<String> response, Set<String> requestedScopes) {
+    private IssuedToken toIssuedToken(HttpResponse<String> response, Set<String> requestedScopes, Instant requestedAt) {
         if (response.body() == null) {
             throw malformed(response, "body exceeds " + MAX_RESPONSE_BYTES + " bytes");
         }
@@ -272,7 +274,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
                 : requestedScopes;
         Instant expiresAt;
         try {
-            expiresAt = clock.instant().plusSeconds(expiresIn);
+            expiresAt = requestedAt.plusSeconds(expiresIn);
         } catch (ArithmeticException | DateTimeException e) {
             // A positive expires_in can still be too large for an Instant.
             throw malformed(response, "invalid expires_in");
