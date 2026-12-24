@@ -372,9 +372,11 @@ class HttpTokenEndpointSpec extends Specification {
         endpoint().refresh("rt", SCOPES).token().scopes() == ["bot", "bot.read"] as Set
     }
 
-    def "#call uses the requested scopes without a warning when the response omits scope"(String call) {
+    def "#call uses the requested scopes without a warning when the response #description"(
+            String call, String scope, String description) {
         given:
-        respond(200, '{"access_token":"at","expires_in":"3600"}')
+        def field = scope == null ? '' : ',"scope":' + scope
+        respond(200, '{"access_token":"at","expires_in":"3600"' + field + '}')
         def requested = ["bot", "user.read"] as Set
 
         when:
@@ -385,7 +387,15 @@ class HttpTokenEndpointSpec extends Specification {
         warnings.isEmpty()
 
         where:
-        call << ["issue", "refresh"]
+        call      | scope  | description
+        "issue"   | null   | "omits scope"
+        "issue"   | '""'   | "sends an empty scope"
+        "issue"   | '"  "' | "sends a blank scope"
+        "issue"   | '123'  | "sends a non-string scope"
+        "refresh" | null   | "omits scope"
+        "refresh" | '""'   | "sends an empty scope"
+        "refresh" | '"  "' | "sends a blank scope"
+        "refresh" | '123'  | "sends a non-string scope"
     }
 
     def "#call keeps the granted scopes and warns when they differ from the #basis ones"(String call, String basis) {
