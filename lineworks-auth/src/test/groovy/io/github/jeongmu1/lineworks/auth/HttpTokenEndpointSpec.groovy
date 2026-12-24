@@ -181,6 +181,31 @@ class HttpTokenEndpointSpec extends Specification {
         noExceptionThrown()
     }
 
+    def "rejects tokenUri with port #uri"(String uri) {
+        when:
+        create([tokenUri: URI.create(uri)])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "tokenUri port must be between 1 and 65535"
+
+        where:
+        uri << ["https://example.com:0/token", "https://example.com:65536/token", "https://example.com:99999/token",
+                "http://127.0.0.1:0/token"]
+    }
+
+    def "accepts tokenUri with port #uri"(String uri) {
+        when:
+        create([tokenUri: URI.create(uri)])
+
+        then:
+        noExceptionThrown()
+
+        where:
+        uri << ["https://example.com:1/token", "https://example.com:65535/token", "https://example.com/token",
+                "https://example.com:/token"]
+    }
+
     // Step 1b: factory
 
     def "create posts to the given uri with the credentials' client id and secret"() {

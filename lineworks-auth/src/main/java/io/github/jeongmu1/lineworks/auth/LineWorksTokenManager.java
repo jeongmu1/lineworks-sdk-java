@@ -373,7 +373,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * tokens. To reach the endpoint through a proxy, keep this URI and set the proxy on
          * {@link #httpClient(HttpClient)}.
          *
-         * @param tokenUri the token endpoint URI; must be an absolute https URI, or http to a loopback host
+         * @param tokenUri the token endpoint URI; must be an absolute https URI, or http to a loopback host, with no
+         *     port or a port in 1-65535
          * @return this builder
          */
         public Builder tokenUri(final URI tokenUri) {
@@ -450,7 +451,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} has no scope
          *     or a scope with a control character, a margin or the retry interval is not positive, a timeout is not
          *     positive or is longer than 10 minutes, {@code margin} is not greater than {@code safetyMargin}, {@code tokenUri} is not an absolute
-         *     https URI or an http URI to a loopback host, or {@code httpClient} follows redirects or has a connect
+         *     https URI or an http URI to a loopback host or has a port outside 1-65535, or {@code httpClient} follows redirects or has a connect
          *     timeout longer than 10 minutes
          * @throws IllegalStateException if both {@link #connectTimeout(Duration)} and {@link #httpClient(HttpClient)}
          *     were called

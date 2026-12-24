@@ -90,7 +90,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
      * @throws IllegalArgumentException if {@code uri} is not an absolute https URI or an http URI to a loopback
-     *     host, or a timeout is not positive or is longer than 10 minutes
+     *     host, its port is outside 1-65535, or a timeout is not positive or is longer than 10 minutes
      */
     static HttpTokenEndpoint create(
             ServiceAccountCredentials credentials,
@@ -116,7 +116,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
      * @return a new endpoint
      * @throws NullPointerException if any argument is {@code null}
      * @throws IllegalArgumentException if {@code uri} is not an absolute https URI or an http URI to a loopback
-     *     host, the timeout is not positive or is longer than 10 minutes, or {@code httpClient} follows
+     *     host, its port is outside 1-65535, the timeout is not positive or is longer than 10 minutes, or {@code httpClient} follows
      *     redirects or has a connect timeout longer than 10 minutes
      */
     static HttpTokenEndpoint withHttpClient(
@@ -149,6 +149,11 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             HttpRequest.newBuilder(uri);
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("tokenUri must be an absolute http or https URI", e);
+        }
+        // URI accepts any port number; the HTTP client would fail only on the first request with "port out of range".
+        int port = uri.getPort();
+        if (port != -1 && (port < 1 || port > 65535)) {
+            throw new IllegalArgumentException("tokenUri port must be between 1 and 65535");
         }
         // Plain http would send the client secret and tokens in clear text; allow it only for a local mock server.
         if ("http".equalsIgnoreCase(scheme) && !isLoopback(uri.getHost())) {

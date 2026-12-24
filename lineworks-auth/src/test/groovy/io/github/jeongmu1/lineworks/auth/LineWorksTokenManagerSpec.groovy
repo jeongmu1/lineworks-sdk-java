@@ -189,6 +189,15 @@ class LineWorksTokenManagerSpec extends Specification {
         uri << ["/oauth2/v2.0/token", "ftp://example.com/token", "http:token", "http:///token"]
     }
 
+    def "rejects tokenUri with an out-of-range port"() {
+        when:
+        create([tokenUri: URI.create("https://example.com:65536/token")])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "tokenUri port must be between 1 and 65535"
+    }
+
     def "rejects empty scopes"() {
         when:
         create([scopes: Set.of()])
