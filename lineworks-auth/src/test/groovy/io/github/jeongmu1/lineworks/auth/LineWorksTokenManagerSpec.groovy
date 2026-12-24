@@ -782,7 +782,19 @@ class LineWorksTokenManagerSpec extends Specification {
 
         then: "one request, and every caller gets its failure"
         issueCalls.get() == 1
-        outcomes.every { it.is(failure) }
+        outcomes.count { it.is(failure) } == 1
+
+        and: "the waiting callers get their own copies of it"
+        def copies = outcomes.findAll { !it.is(failure) }
+        copies.size() == threads - 1
+        copies.every {
+            it instanceof LineWorksAuthException
+                    && it.cause.is(failure)
+                    && it.status == 503
+                    && it.error == "temporarily_unavailable"
+                    && it.message == "Token renewal failed in a concurrent call: " + failure.message
+        }
+        copies.every { copy -> copies.count { it.is(copy) } == 1 }
 
         when: "the next call tries again"
         def token = manager.getToken()

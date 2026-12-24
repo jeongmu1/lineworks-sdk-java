@@ -38,7 +38,8 @@ public class LineWorksAuthException extends RuntimeException {
         this(0, null, message, cause);
     }
 
-    private LineWorksAuthException(int status, String error, String message, Throwable cause) {
+    // Package-private so the token manager can rethrow a shared failure with its status and error.
+    LineWorksAuthException(int status, String error, String message, Throwable cause) {
         super(message, cause);
         this.status = status;
         this.error = error;

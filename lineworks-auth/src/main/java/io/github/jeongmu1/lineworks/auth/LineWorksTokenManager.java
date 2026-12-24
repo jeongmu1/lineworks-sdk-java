@@ -23,8 +23,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * </ol>
  *
  * <p>Only one renewal runs at a time. While it runs, other callers get the cached token if it is outside the safety
- * margin, and wait for the renewal otherwise. Callers that waited get its outcome: if it failed, they get the same
- * exception without sending another request, and the next call tries again.
+ * margin, and wait for the renewal otherwise. Callers that waited get its outcome: if it failed, they get a
+ * {@link LineWorksAuthException} with the same status and error, caused by that failure, without sending another
+ * request, and the next call tries again.
  *
  * <p>Create one instance per app and share it. Do not share its refresh token with other instances or servers: with
  * Refresh Token Rotation off, each refresh revokes the access token previously refreshed from the same refresh token.
@@ -120,7 +121,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             // Share the failure instead of sending the same request again: during an outage, each waiting caller
             // would otherwise retry in turn, and the last one would wait for all of them.
             RuntimeException failure = lastFailure;
-            if (failure != failureSeen) throw failure;
+            if (failure != failureSeen) throw shared(failure);
 
             IssuedToken previous = latest == null ? null : latest.issued();
             IssuedToken renewed;
@@ -156,6 +157,19 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * Wraps a failure from another caller's renewal in a new exception, so it carries this caller's stack trace and
+     * is not shared between threads. Other runtime exceptions are programming errors and are rethrown as they are.
+     */
+    private static RuntimeException shared(final RuntimeException failure) {
+        if (!(failure instanceof LineWorksAuthException auth)) return failure;
+        return new LineWorksAuthException(
+                auth.getStatus(),
+                auth.getError(),
+                "Token renewal failed in a concurrent call: " + auth.getMessage(),
+                auth);
     }
 
     private boolean isFresh(TokenState s) {
