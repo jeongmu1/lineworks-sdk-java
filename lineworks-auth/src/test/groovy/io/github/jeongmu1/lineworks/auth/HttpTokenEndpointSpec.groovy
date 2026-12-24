@@ -12,6 +12,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.time.temporal.ChronoUnit
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
@@ -37,7 +38,7 @@ class HttpTokenEndpointSpec extends Specification {
     static final Logger JUL_LOGGER = Logger.getLogger(HttpTokenEndpoint.name)
     static final Map DEFAULTS = [
             httpClient    : HttpClient.newHttpClient(),
-            uri           : TOKEN_URI,
+            tokenUri      : TOKEN_URI,
             credentials   : TestKeys.credentials(),
             requestTimeout: Duration.ofSeconds(5),
             clock         : CLOCK,
@@ -87,7 +88,7 @@ class HttpTokenEndpointSpec extends Specification {
         e.message == "$field must not be null"
 
         where:
-        field << ["httpClient", "uri", "credentials", "requestTimeout", "clock"]
+        field << ["httpClient", "tokenUri", "credentials", "requestTimeout", "clock"]
     }
 
     def "rejects non-positive request timeout (#description)"(Duration timeout, String description) {
@@ -104,30 +105,45 @@ class HttpTokenEndpointSpec extends Specification {
         Duration.ofSeconds(-1) | "negative"
     }
 
-    def "rejects a request timeout too large for milliseconds"() {
+    def "rejects a request timeout longer than 10 minutes (#description)"(Duration timeout, String description) {
         when:
-        create([requestTimeout: Duration.ofSeconds(Long.MAX_VALUE)])
+        create([requestTimeout: timeout])
 
         then:
         def e = thrown(IllegalArgumentException)
-        e.message == "requestTimeout is too large"
+        e.message == "requestTimeout must be at most 10 minutes"
+
+        where:
+        timeout                             | description
+        Duration.ofMinutes(10).plusNanos(1) | "by one nanosecond"
+        Duration.ofMillis(Long.MAX_VALUE)   | "Long.MAX_VALUE milliseconds"
+        Duration.ofSeconds(Long.MAX_VALUE)  | "Long.MAX_VALUE seconds"
+        ChronoUnit.FOREVER.duration         | "forever"
     }
 
-    def "accepts the largest request timeout in milliseconds"() {
+    def "sends a request with a request timeout of exactly 10 minutes and leaves a shared client usable"() {
+        given:
+        respond(200, OK_BODY)
+        def uri = URI.create("http://127.0.0.1:${server.address.port}/token")
+        def shared = HttpClient.newHttpClient()
+
         when:
-        create([requestTimeout: Duration.ofMillis(Long.MAX_VALUE)])
+        def issued = create([httpClient: shared, tokenUri: uri, requestTimeout: Duration.ofMinutes(10)]).refresh("rt", SCOPES)
+        def other = shared.send(HttpRequest.newBuilder(uri).POST(HttpRequest.BodyPublishers.ofString("")).build(),
+                HttpResponse.BodyHandlers.ofString())
 
         then:
-        noExceptionThrown()
+        issued.token().accessToken() == "jp1-access"
+        other.statusCode() == 200
     }
 
     def "rejects plain http to the non-loopback host #uri"(String uri) {
         when:
-        create([uri: URI.create(uri)])
+        create([tokenUri: URI.create(uri)])
 
         then:
         def e = thrown(IllegalArgumentException)
-        e.message == "uri must use https unless it points to a loopback host"
+        e.message == "tokenUri must use https unless it points to a loopback host"
 
         where:
         uri << ["http://example.com/token", "http://10.0.0.1/token", "http://127.example.com/token"]
@@ -135,7 +151,7 @@ class HttpTokenEndpointSpec extends Specification {
 
     def "accepts plain http to the loopback host #uri"(String uri) {
         when:
-        create([uri: URI.create(uri)])
+        create([tokenUri: URI.create(uri)])
 
         then:
         noExceptionThrown()
@@ -147,11 +163,11 @@ class HttpTokenEndpointSpec extends Specification {
 
     def "rejects uri #uri"(String uri) {
         when:
-        create([uri: URI.create(uri)])
+        create([tokenUri: URI.create(uri)])
 
         then:
         def e = thrown(IllegalArgumentException)
-        e.message == "uri must be an absolute http or https URI"
+        e.message == "tokenUri must be an absolute http or https URI"
 
         where:
         uri << ["/oauth2/v2.0/token", "ftp://example.com/token", "http:token", "http:///token"]
@@ -159,10 +175,35 @@ class HttpTokenEndpointSpec extends Specification {
 
     def "accepts an https uri"() {
         when:
-        create([uri: URI.create("https://auth.worksmobile.com/oauth2/v2.0/token")])
+        create([tokenUri: URI.create("https://auth.worksmobile.com/oauth2/v2.0/token")])
 
         then:
         noExceptionThrown()
+    }
+
+    def "rejects tokenUri with port #uri"(String uri) {
+        when:
+        create([tokenUri: URI.create(uri)])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "tokenUri port must be between 1 and 65535"
+
+        where:
+        uri << ["https://example.com:0/token", "https://example.com:65536/token", "https://example.com:99999/token",
+                "http://127.0.0.1:0/token"]
+    }
+
+    def "accepts tokenUri with port #uri"(String uri) {
+        when:
+        create([tokenUri: URI.create(uri)])
+
+        then:
+        noExceptionThrown()
+
+        where:
+        uri << ["https://example.com:1/token", "https://example.com:65535/token", "https://example.com/token",
+                "https://example.com:/token"]
     }
 
     // Step 1b: factory
@@ -208,6 +249,38 @@ class HttpTokenEndpointSpec extends Specification {
         noExceptionThrown()
     }
 
+    def "withHttpClient rejects a client whose connect timeout is longer than 10 minutes (#description)"(
+            Duration timeout, String description) {
+        given:
+        def httpClient = HttpClient.newBuilder().connectTimeout(timeout).build()
+
+        when:
+        HttpTokenEndpoint.withHttpClient(TestKeys.credentials(), TOKEN_URI, httpClient, Duration.ofSeconds(5), CLOCK)
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "httpClient connect timeout must be at most 10 minutes"
+
+        where:
+        timeout                             | description
+        Duration.ofMinutes(10).plusNanos(1) | "by one nanosecond"
+        Duration.ofSeconds(Long.MAX_VALUE)  | "Long.MAX_VALUE seconds"
+        ChronoUnit.FOREVER.duration         | "forever"
+    }
+
+    def "withHttpClient accepts a client #description"(HttpClient httpClient, String description) {
+        when:
+        HttpTokenEndpoint.withHttpClient(TestKeys.credentials(), TOKEN_URI, httpClient, Duration.ofSeconds(5), CLOCK)
+
+        then:
+        noExceptionThrown()
+
+        where:
+        httpClient                                                             | description
+        HttpClient.newHttpClient()                                             | "without a connect timeout"
+        HttpClient.newBuilder().connectTimeout(Duration.ofMinutes(10)).build() | "with a connect timeout of exactly 10 minutes"
+    }
+
     def "create rejects null #field"(String field) {
         given:
         def args = [credentials   : TestKeys.credentials(), tokenUri: TOKEN_URI,
@@ -237,6 +310,34 @@ class HttpTokenEndpointSpec extends Specification {
         timeout                | description
         Duration.ZERO          | "zero"
         Duration.ofSeconds(-1) | "negative"
+    }
+
+    def "create rejects a connect timeout longer than 10 minutes (#description)"(Duration timeout, String description) {
+        when:
+        HttpTokenEndpoint.create(TestKeys.credentials(), TOKEN_URI, timeout, Duration.ofSeconds(5), CLOCK)
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "connectTimeout must be at most 10 minutes"
+
+        where:
+        timeout                             | description
+        Duration.ofMinutes(10).plusNanos(1) | "by one nanosecond"
+        Duration.ofSeconds(Long.MAX_VALUE)  | "Long.MAX_VALUE seconds"
+        ChronoUnit.FOREVER.duration         | "forever"
+    }
+
+    def "create sends a request with a connect timeout of exactly 10 minutes"() {
+        given:
+        respond(200, OK_BODY)
+        def uri = URI.create("http://127.0.0.1:${server.address.port}/token")
+
+        when:
+        def issued = HttpTokenEndpoint.create(
+                TestKeys.credentials(), uri, Duration.ofMinutes(10), Duration.ofSeconds(5), CLOCK).refresh("rt", SCOPES)
+
+        then:
+        issued.token().accessToken() == "jp1-access"
     }
 
     // Step 2: request
@@ -341,7 +442,7 @@ class HttpTokenEndpointSpec extends Specification {
         }
 
         when:
-        exchange(create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock), call, SCOPES)
+        exchange(create(tokenUri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock), call, SCOPES)
 
         then:
         def e = thrown(LineWorksAuthException)
@@ -368,7 +469,7 @@ class HttpTokenEndpointSpec extends Specification {
 
         when:
         def issued = exchange(
-                create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock), call, SCOPES)
+                create(tokenUri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock), call, SCOPES)
 
         then:
         issued.token().expiresAt() == NOW.plusSeconds(3600)
@@ -390,7 +491,38 @@ class HttpTokenEndpointSpec extends Specification {
         null         | "omits it"
         '""'         | "sends it empty"
         '"  "'       | "sends it blank"
+        '"\\uFEFF"'   | "sends only a BOM"
+        '"\\u00A0 "'  | "sends only a no-break space"
         '123'        | "sends a non-string"
+    }
+
+    def "issue sends the scopes in sorted order"() {
+        given:
+        respond(200, OK_BODY)
+
+        when:
+        endpoint().issue("jwt", ["user", "bot", "bot.read"] as LinkedHashSet)
+
+        then:
+        form(received.body).scope == "bot bot.read user"
+    }
+
+    def "splits a granted scope on any whitespace (#description)"(String scope, String description) {
+        given:
+        respond(200, OK_BODY.replace('"scope":"bot"', '"scope":"' + scope + '"'))
+
+        when:
+        def issued = endpoint().issue("jwt", ["bot", "user"] as Set)
+
+        then:
+        issued.token().scopes() == ["bot", "user"] as Set
+        warnings.empty
+
+        where:
+        scope                | description
+        "bot\\u3000user"     | "ideographic space"
+        "bot\\u00A0user"     | "no-break space"
+        " bot\\t\\tuser\\n" | "tabs and a newline"
     }
 
     def "splits a space-separated scope"() {
@@ -420,10 +552,12 @@ class HttpTokenEndpointSpec extends Specification {
         "issue"   | null   | "omits scope"
         "issue"   | '""'   | "sends an empty scope"
         "issue"   | '"  "' | "sends a blank scope"
+        "issue"   | '"\\uFEFF\\u00A0"' | "sends a BOM and a no-break space as scope"
         "issue"   | '123'  | "sends a non-string scope"
         "refresh" | null   | "omits scope"
         "refresh" | '""'   | "sends an empty scope"
         "refresh" | '"  "' | "sends a blank scope"
+        "refresh" | '"\\uFEFF\\u00A0"' | "sends a BOM and a no-break space as scope"
         "refresh" | '123'  | "sends a non-string scope"
     }
 
@@ -505,6 +639,7 @@ class HttpTokenEndpointSpec extends Specification {
         e.error == null
         e.message == "Malformed token response (HTTP 200): " + reason
         !e.message.contains("secret-at")
+        !e.message.contains("secret-rt")
         e.cause == null
 
         where:
@@ -512,11 +647,19 @@ class HttpTokenEndpointSpec extends Specification {
         'not json'                                      | "body is not a JSON object" | "not JSON"
         '{"expires_in":"3600"}'                         | "missing access_token"      | "missing access_token"
         '{"access_token":"","expires_in":"3600"}'       | "missing access_token"      | "blank access_token"
+        '{"access_token":"\\uFEFF","expires_in":"3600"}' | "missing access_token"    | "BOM-only access_token"
+        '{"access_token":"\\u00A0\\u3000","expires_in":"3600"}' | "missing access_token" | "Unicode-space-only access_token"
         '{"access_token":"secret-at"}'                  | "missing expires_in"        | "missing expires_in"
         '{"access_token":"secret-at","expires_in":"x"}' | "invalid expires_in"        | "non-numeric expires_in"
         '{"access_token":"secret-at","expires_in":0}'   | "invalid expires_in"        | "zero expires_in"
         '{"access_token":"secret-at","expires_in":9223372036854775807}' | "invalid expires_in" | "overflowing expires_in"
         '{"access_token":"secret-at","expires_in":32000000000000000}'   | "invalid expires_in" | "expires_in past Instant.MAX"
+        '{"access_token":"secret-at\\r\\n","expires_in":"3600"}'        | "access_token contains control characters" | "CR LF in access_token"
+        '{"access_token":"secret\\nat","expires_in":"3600"}'            | "access_token contains control characters" | "LF inside access_token"
+        '{"access_token":"secret-at\\u0000","expires_in":"3600"}'       | "access_token contains control characters" | "NUL in access_token"
+        '{"access_token":"secret-at\\u007F","expires_in":"3600"}'       | "access_token contains control characters" | "DEL in access_token"
+        '{"access_token":"ok","refresh_token":"secret-rt\\r\\n","expires_in":"3600"}' | "refresh_token contains control characters" | "CR LF in refresh_token"
+        '{"access_token":"ok","refresh_token":"secret-rt\\u0085","expires_in":"3600"}'  | "refresh_token contains control characters" | "C1 control in refresh_token"
     }
 
     // Step 4: error response
@@ -576,7 +719,7 @@ class HttpTokenEndpointSpec extends Specification {
         respond(400, '{"error":"bad xxabcyy","error_description":"rejected xxabcyy"}')
         def credentials = new ServiceAccountCredentials("client-id", "abc", "sa@example", TestKeys.pkcs8Pem())
         def endpoint = create(
-                uri: URI.create("http://127.0.0.1:${server.address.port}/token"), credentials: credentials)
+                tokenUri: URI.create("http://127.0.0.1:${server.address.port}/token"), credentials: credentials)
 
         when:
         endpoint.refresh("xxabcyy", SCOPES)
@@ -596,7 +739,7 @@ class HttpTokenEndpointSpec extends Specification {
                 ? new ServiceAccountCredentials("client-id", secret, "sa@example", TestKeys.pkcs8Pem())
                 : TestKeys.credentials()
         def endpoint = create(
-                uri: URI.create("http://127.0.0.1:${server.address.port}/token"), credentials: credentials)
+                tokenUri: URI.create("http://127.0.0.1:${server.address.port}/token"), credentials: credentials)
 
         when:
         call == "issue"
@@ -661,8 +804,8 @@ class HttpTokenEndpointSpec extends Specification {
 
     def "stops reading a chunked body once it passes the limit and keeps the status #status"(
             int status, String message) {
-        given: "a body without Content-Length that passes the limit, then stalls without ending"
-        respondChunkedAndStall(status, HttpTokenEndpoint.MAX_RESPONSE_BYTES + 1)
+        given: "a chunked body without Content-Length that the server keeps writing until the client hangs up"
+        def aborted = respondChunkedUntilAborted(status)
 
         when:
         long started = System.nanoTime()
@@ -674,6 +817,9 @@ class HttpTokenEndpointSpec extends Specification {
         e.error == null
         e.message == message
         Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(2)
+
+        and: "the client closed the connection, so the server could not go on writing"
+        aborted.await(5, TimeUnit.SECONDS)
 
         where:
         status | message
@@ -811,12 +957,12 @@ class HttpTokenEndpointSpec extends Specification {
     /** Creates an endpoint from {@link #DEFAULTS}, replacing the given arguments. */
     static HttpTokenEndpoint create(Map overrides = [:]) {
         def args = DEFAULTS + overrides
-        new HttpTokenEndpoint(args.httpClient, args.uri, args.credentials, args.requestTimeout, args.clock)
+        new HttpTokenEndpoint(args.httpClient, args.tokenUri, args.credentials, args.requestTimeout, args.clock)
     }
 
     /** Creates an endpoint that calls the server started by {@link #respond}. */
     HttpTokenEndpoint endpoint(Duration timeout = Duration.ofSeconds(5)) {
-        create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), requestTimeout: timeout)
+        create(tokenUri: URI.create("http://127.0.0.1:${server.address.port}/token"), requestTimeout: timeout)
     }
 
     /** Starts a server that records the request and answers with the given status and body after {@code delay}. */
@@ -837,10 +983,12 @@ class HttpTokenEndpointSpec extends Specification {
     }
 
     /**
-     * Starts a server that sends {@code length} bytes chunked, without Content-Length, in 8 KiB writes, then stalls
-     * without ending the body until the spec ends.
+     * Starts a server that writes a chunked body, without Content-Length, in 8 KiB writes for up to 5 seconds or until
+     * the spec ends. The returned latch is released when a write fails, which happens only once the client closes
+     * the connection: a client that kept reading and discarding the body would let the writes go on.
      */
-    void respondChunkedAndStall(int status, int length) {
+    CountDownLatch respondChunkedUntilAborted(int status) {
+        def aborted = new CountDownLatch(1)
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/token") { HttpExchange exchange ->
             exchange.requestBody.readAllBytes()
@@ -848,18 +996,19 @@ class HttpTokenEndpointSpec extends Specification {
             // A length of 0 makes HttpServer send the body chunked.
             exchange.sendResponseHeaders(status, 0)
             def chunk = ("x" * 8192).getBytes(StandardCharsets.UTF_8)
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
             try {
-                for (int sent = 0; sent < length; sent += chunk.length) {
-                    exchange.responseBody.write(chunk, 0, Math.min(chunk.length, length - sent))
+                while (System.nanoTime() < deadline && stalled.count > 0) {
+                    exchange.responseBody.write(chunk)
                     exchange.responseBody.flush()
                 }
-                stalled.await(5, TimeUnit.SECONDS)
                 exchange.close()
             } catch (IOException ignored) {
-                // The client may close the connection once it passes the limit.
+                aborted.countDown()
             }
         }
         server.start()
+        aborted
     }
 
     /** Starts a server that sends the headers and the first byte of a body, then stalls until the spec ends. */

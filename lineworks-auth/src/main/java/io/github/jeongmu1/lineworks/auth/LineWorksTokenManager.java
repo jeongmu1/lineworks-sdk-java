@@ -86,21 +86,18 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             final Clock clock) {
         Objects.requireNonNull(jwtSigner, "jwtSigner must not be null");
         Objects.requireNonNull(endpoint, "endpoint must not be null");
-        Objects.requireNonNull(scopes, "scopes must not be null");
         Objects.requireNonNull(clock, "clock must not be null");
         Checks.requirePositive(margin, "margin");
         Checks.requirePositive(safetyMargin, "safetyMargin");
         Checks.requirePositive(retryInterval, "retryInterval");
-        if (scopes.isEmpty()) {
-            throw new IllegalArgumentException("scopes must not be empty");
-        }
+        Set<String> normalizedScopes = Checks.normalizeScopes(scopes);
         if (margin.compareTo(safetyMargin) <= 0) {
             throw new IllegalArgumentException("margin must be greater than safetyMargin");
         }
 
         this.jwtSigner = jwtSigner;
         this.endpoint = endpoint;
-        this.scopes = Set.copyOf(scopes);
+        this.scopes = normalizedScopes;
         this.margin = margin;
         this.safetyMargin = safetyMargin;
         this.retryInterval = retryInterval;
@@ -111,7 +108,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      * Returns a builder for a token manager.
      *
      * @param credentials the app credentials
-     * @param scopes the scopes to request
+     * @param scopes the scopes to request; each element is split on whitespace, so {@code "bot user"} requests
+     *     {@code bot} and {@code user}
      * @return a new builder
      */
     public static Builder builder(final ServiceAccountCredentials credentials, final Set<String> scopes) {
@@ -375,7 +373,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * tokens. To reach the endpoint through a proxy, keep this URI and set the proxy on
          * {@link #httpClient(HttpClient)}.
          *
-         * @param tokenUri the token endpoint URI; must be an absolute https URI, or http to a loopback host
+         * @param tokenUri the token endpoint URI; must be an absolute https URI, or http to a loopback host, with no
+         *     port or a port in 1-65535
          * @return this builder
          */
         public Builder tokenUri(final URI tokenUri) {
@@ -388,7 +387,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          *
          * <p>Cannot be combined with {@link #httpClient(HttpClient)}; set the connect timeout on that client instead.
          *
-         * @param connectTimeout the connect timeout; must be positive
+         * @param connectTimeout the connect timeout; must be positive and at most 10 minutes
          * @return this builder
          */
         public Builder connectTimeout(final Duration connectTimeout) {
@@ -408,7 +407,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * on a 307 or 308 response it would resend the request body, which holds the client secret and tokens, to
          * the new location.
          *
-         * @param httpClient the HTTP client; must not follow redirects
+         * @param httpClient the HTTP client; must not follow redirects, and its connect timeout, if set, must be at
+         *     most 10 minutes
          * @return this builder
          */
         public Builder httpClient(final HttpClient httpClient) {
@@ -424,7 +424,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * <p>When no usable token is cached, other callers of {@link LineWorksTokenManager#getToken()} wait for the
          * renewing request, so a long timeout also delays them.
          *
-         * @param requestTimeout the request timeout; must be positive and at most {@link Long#MAX_VALUE} milliseconds
+         * @param requestTimeout the request timeout; must be positive and at most 10 minutes
          * @return this builder
          */
         public Builder requestTimeout(final Duration requestTimeout) {
@@ -447,11 +447,12 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * Builds the token manager.
          *
          * @return a new token manager
-         * @throws NullPointerException if a required value is {@code null}
-         * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} is empty, a
-         *     margin, the retry interval or a timeout is not positive, {@code requestTimeout} is longer than {@link Long#MAX_VALUE}
-         *     milliseconds, {@code margin} is not greater than {@code safetyMargin}, {@code tokenUri} is not an
-         *     absolute https URI or an http URI to a loopback host, or {@code httpClient} follows redirects
+         * @throws NullPointerException if a required value or a scope is {@code null}
+         * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} has no scope
+         *     or a scope with a control character, a margin or the retry interval is not positive, a timeout is not
+         *     positive or is longer than 10 minutes, {@code margin} is not greater than {@code safetyMargin}, {@code tokenUri} is not an absolute
+         *     https URI or an http URI to a loopback host or has a port outside 1-65535, or {@code httpClient} follows redirects or has a connect
+         *     timeout longer than 10 minutes
          * @throws IllegalStateException if both {@link #connectTimeout(Duration)} and {@link #httpClient(HttpClient)}
          *     were called
          */
@@ -465,7 +466,6 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             if (!httpClientSet) {
                 return HttpTokenEndpoint.create(credentials, tokenUri, connectTimeout, requestTimeout, clock);
             }
-            Objects.requireNonNull(httpClient, "httpClient must not be null");
             if (connectTimeoutSet) {
                 throw new IllegalStateException(
                         "connectTimeout cannot be combined with httpClient; set the connect timeout on the HttpClient");

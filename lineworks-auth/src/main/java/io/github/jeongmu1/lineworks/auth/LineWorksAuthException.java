@@ -7,7 +7,9 @@ package io.github.jeongmu1.lineworks.auth;
  * the OAuth {@code error} code. For a failure without a response (for example a network error), the status is
  * {@code 0}, the error is {@code null} and the cause is set.
  *
- * <p>The message never contains credentials or tokens.
+ * <p>The secrets sent in the failed request (the Client Secret, the JWT assertion and the refresh token) are masked
+ * in the message. Other text from the server's error response, such as {@code error_description}, is included as
+ * the server sent it.
  */
 public class LineWorksAuthException extends RuntimeException {
 

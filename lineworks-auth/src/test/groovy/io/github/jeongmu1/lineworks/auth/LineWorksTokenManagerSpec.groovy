@@ -94,14 +94,38 @@ class LineWorksTokenManagerSpec extends Specification {
         e.message == "httpClient must not follow redirects: a redirect would resend the client secret and tokens"
     }
 
-    def "accepts httpClient with the other HTTP settings"() {
+    def "passes httpClient and requestTimeout to the endpoint"() {
+        given:
+        def httpClient = HttpClient.newHttpClient()
+
         when:
-        create([httpClient    : HttpClient.newHttpClient(),
-                tokenUri      : URI.create("https://example.com/token"),
-                requestTimeout: Duration.ofSeconds(3)])
+        def manager = create([httpClient    : httpClient,
+                              tokenUri      : URI.create("https://example.com/token"),
+                              requestTimeout: Duration.ofSeconds(3)])
 
         then:
-        noExceptionThrown()
+        def endpoint = manager.@endpoint as HttpTokenEndpoint
+        endpoint.@httpClient.is(httpClient)
+        endpoint.@requestTimeout == Duration.ofSeconds(3)
+    }
+
+    def "passes connectTimeout and requestTimeout to the endpoint it creates"() {
+        when:
+        def manager = create([connectTimeout: Duration.ofSeconds(2), requestTimeout: Duration.ofSeconds(3)])
+
+        then:
+        def endpoint = manager.@endpoint as HttpTokenEndpoint
+        endpoint.@httpClient.connectTimeout() == Optional.of(Duration.ofSeconds(2))
+        endpoint.@requestTimeout == Duration.ofSeconds(3)
+    }
+
+    def "uses the default timeouts when none is set"() {
+        when:
+        def endpoint = create().@endpoint as HttpTokenEndpoint
+
+        then:
+        endpoint.@httpClient.connectTimeout() == Optional.of(HttpTokenEndpoint.DEFAULT_CONNECT_TIMEOUT)
+        endpoint.@requestTimeout == HttpTokenEndpoint.DEFAULT_REQUEST_TIMEOUT
     }
 
     def "sends token requests through the given httpClient"() {
@@ -156,6 +180,27 @@ class LineWorksTokenManagerSpec extends Specification {
         "requestTimeout" | Duration.ofSeconds(-1) | "negative"
     }
 
+    def "rejects #field longer than 10 minutes"(String field) {
+        when:
+        create([(field): Duration.ofMinutes(10).plusNanos(1)])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "$field must be at most 10 minutes"
+
+        where:
+        field << ["connectTimeout", "requestTimeout"]
+    }
+
+    def "rejects an httpClient whose connect timeout is longer than 10 minutes"() {
+        when:
+        create([httpClient: HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(Long.MAX_VALUE)).build()])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "httpClient connect timeout must be at most 10 minutes"
+    }
+
     def "rejects tokenUri #uri"(String uri) {
         when:
         create([tokenUri: URI.create(uri)])
@@ -168,6 +213,15 @@ class LineWorksTokenManagerSpec extends Specification {
         uri << ["/oauth2/v2.0/token", "ftp://example.com/token", "http:token", "http:///token"]
     }
 
+    def "rejects tokenUri with an out-of-range port"() {
+        when:
+        create([tokenUri: URI.create("https://example.com:65536/token")])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "tokenUri port must be between 1 and 65535"
+    }
+
     def "rejects empty scopes"() {
         when:
         create([scopes: Set.of()])
@@ -175,6 +229,62 @@ class LineWorksTokenManagerSpec extends Specification {
         then:
         def e = thrown(IllegalArgumentException)
         e.message == "scopes must not be empty"
+    }
+
+    def "rejects scopes that are only whitespace (#scopes.inspect())"(Set<String> scopes) {
+        when:
+        create([scopes: scopes])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "scopes must not be empty"
+
+        where:
+        scopes << [[""] as Set, ["", " ", "\n"] as Set, ["\u3000\uFEFF"] as Set]
+    }
+
+    def "rejects scopes containing null"() {
+        when:
+        create([scopes: ["bot", null] as Set])
+
+        then:
+        def e = thrown(NullPointerException)
+        e.message == "scopes must not contain null"
+    }
+
+    def "rejects a scope with a control character (#description)"(String scope, String shown, String description) {
+        when:
+        create([scopes: ["bot", scope] as Set])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "scopes must not contain control characters: \"$shown\""
+
+        where:
+        scope          | shown               | description
+        "bot\u0000"    | "bot\\u0000"       | "NUL"
+        "user\u007Fx"  | "user\\u007Fx"     | "DEL"
+        "\u0085bot.read" | "\\u0085bot.read" | "C1 control"
+    }
+
+    def "splits, trims and dedupes configured scopes #scopes.inspect()"(Set<String> scopes, Set<String> sent) {
+        given:
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, scopes: scopes])
+
+        when:
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, sent) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        where:
+        scopes                                  | sent
+        ["bot user"] as Set                     | ["bot", "user"] as Set
+        ["bot\n", "bot"] as Set                 | ["bot"] as Set
+        ["bot\u3000user\u00A0bot.read"] as Set  | ["bot", "user", "bot.read"] as Set
+        ["", "bot"] as Set                      | ["bot"] as Set
+        [" bot.read ", "\uFEFFbot"] as Set      | ["bot", "bot.read"] as Set
     }
 
     def "rejects safetyMargin not less than margin (#description)"(Duration margin, Duration safetyMargin, String description) {
