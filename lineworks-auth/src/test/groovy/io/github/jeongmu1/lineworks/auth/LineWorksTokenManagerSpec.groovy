@@ -923,6 +923,113 @@ class LineWorksTokenManagerSpec extends Specification {
         8       | _
     }
 
+    def "does not share an interrupted renewal with the callers waiting for it"() {
+        given:
+        def interrupted = new LineWorksAuthException("Token request was interrupted", new InterruptedException())
+        def recovered = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def issueCalls = new AtomicInteger()
+        LineWorksTokenManager manager
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    if (issueCalls.incrementAndGet() > 1) return recovered
+                    // Interrupt only once the other caller is queued on the lock, so it waits for this request.
+                    awaitQueued(manager, 1)
+                    Thread.currentThread().interrupt()
+                    throw interrupted
+                },
+                refresh: { String refreshToken, Set<String> requested -> throw new IllegalStateException("unexpected refresh") }
+        ] as TokenEndpoint
+        manager = create([endpoint: endpoint, clock: CLOCK])
+
+        when:
+        def outcomes = runTogether(2, {}) {
+            try {
+                manager.getToken()
+            } catch (LineWorksAuthException e) {
+                // Clear the flag so the pool thread is not left interrupted.
+                assert Thread.interrupted()
+                e
+            }
+        }
+
+        then: "the interrupted caller gets its failure, and the waiting one renews on its own"
+        issueCalls.get() == 2
+        outcomes.count { it.is(interrupted) } == 1
+        outcomes.count { it == recovered.token() } == 1
+    }
+
+    def "returns the cached token without reissuing when the refresh is interrupted while it is usable"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def interrupted = new LineWorksAuthException("Token request was interrupted", new InterruptedException())
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, the refresh is interrupted"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        def token
+        boolean interruptKept
+        try {
+            token = manager.getToken()
+        } finally {
+            interruptKept = Thread.interrupted()
+        }
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> {
+            Thread.currentThread().interrupt()
+            throw interrupted
+        }
+        0 * endpoint.issue(_, _)
+        token == first.token()
+        interruptKept
+
+        and:
+        warnings.size() == 1
+        warnings[0].message.startsWith("Token refresh was interrupted")
+        warnings[0].thrown.is(interrupted)
+    }
+
+    def "throws the interrupted refresh without reissuing when the cached token is not usable"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def interrupted = new LineWorksAuthException("Token request was interrupted", new InterruptedException())
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "at the safety margin, the refresh is interrupted"
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        boolean interruptKept
+        try {
+            manager.getToken()
+        } finally {
+            interruptKept = Thread.interrupted()
+        }
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> {
+            Thread.currentThread().interrupt()
+            throw interrupted
+        }
+        0 * endpoint.issue(_, _)
+        def e = thrown(LineWorksAuthException)
+        e.is(interrupted)
+        interruptKept
+    }
+
     /** Waits until {@code count} threads are queued on the manager's lock, up to 5 seconds. */
     static void awaitQueued(LineWorksTokenManager manager, int count) {
         def deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)

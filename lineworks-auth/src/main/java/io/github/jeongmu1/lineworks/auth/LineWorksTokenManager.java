@@ -18,7 +18,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * <ol>
  *   <li>with the refresh token, keeping the previous refresh token when the response omits a new one, and the
  *       scopes granted so far: the configured scopes are requested again only with a new JWT;
- *   <li>with a new JWT if the refresh fails for any reason, or if there is no refresh token;
+ *   <li>with a new JWT if the refresh fails for any reason other than an interrupt of the calling thread, or if
+ *       there is no refresh token;
  *   <li>if that fails too, the cached token is still returned while it is outside the
  *       {@linkplain Builder#safetyMargin(Duration) safety margin}; otherwise the failure is thrown.
  * </ol>
@@ -26,7 +27,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * <p>Only one renewal runs at a time. While it runs, other callers get the cached token if it is outside the safety
  * margin, and wait for the renewal otherwise. Callers that waited get its outcome: if it failed, they get a
  * {@link LineWorksAuthException} with the same status and error, caused by that failure, without sending another
- * request, and the next call tries again.
+ * request, and the next call tries again. A renewal that ends because its thread was interrupted is not shared: the
+ * callers waiting for it renew on their own.
  *
  * <p>Create one instance per app and share it. Do not share its refresh token with other instances or servers: with
  * Refresh Token Rotation off, each refresh revokes the access token previously refreshed from the same refresh token.
@@ -129,7 +131,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             try {
                 renewed = renew(previous);
             } catch (RuntimeException e) {
-                lastFailure = e;
+                // An interrupt stops only this caller; callers waiting for it renew on their own.
+                if (!Thread.currentThread().isInterrupted()) lastFailure = e;
                 throw e;
             }
             // renew() hands back the cached token when every renewal failed; nothing new to store or check.
@@ -223,6 +226,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             // Without rotation the server omits refresh_token; keep using the previous one.
             return new IssuedToken(refreshed.token(), previous.refreshToken());
         } catch (LineWorksAuthException refreshingException) {
+            // The interrupt would abandon a JWT request right after sending it; do not send one.
+            if (Thread.currentThread().isInterrupted()) {
+                return keepOrThrow(previous, refreshingException, "Token refresh was interrupted");
+            }
             LOGGER.log(Level.DEBUG, "Token refresh failed; issuing a new token with a JWT", refreshingException);
             return reissueOrKeep(previous, refreshingException);
         }
@@ -238,19 +245,29 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             return endpoint.issue(jwtSigner.sign(), scopes);
         } catch (LineWorksAuthException issuingException) {
             if (refreshingException != null) issuingException.addSuppressed(refreshingException);
-            // Recheck against the current clock: the failed requests may have used up the safety margin.
-            // The lock is held, so state still holds the token passed in as previous.
-            if (!isUsable(state)) throw issuingException;
-
             String failed =
                     refreshingException != null ? "Token refresh and reissue both failed" : "Token reissue failed";
-            LOGGER.log(
-                    Level.WARNING,
-                    () -> failed + "; returning the cached token that expires at "
-                            + previous.token().expiresAt(),
-                    issuingException);
-            return previous;
+            return keepOrThrow(previous, issuingException, failed);
         }
+    }
+
+    /**
+     * Returns {@code previous} while it is usable after a failed renewal, and throws {@code failure} otherwise.
+     *
+     * @param what what failed, for the warning logged when {@code previous} is returned
+     */
+    private IssuedToken keepOrThrow(
+            final IssuedToken previous, final LineWorksAuthException failure, final String what) {
+        // Recheck against the current clock: the failed requests may have used up the safety margin.
+        // The lock is held, so state still holds the token passed in as previous.
+        if (!isUsable(state)) throw failure;
+
+        LOGGER.log(
+                Level.WARNING,
+                () -> what + "; returning the cached token that expires at "
+                        + previous.token().expiresAt(),
+                failure);
+        return previous;
     }
 
     /**
