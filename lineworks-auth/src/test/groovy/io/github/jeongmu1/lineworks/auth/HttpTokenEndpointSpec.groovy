@@ -885,18 +885,18 @@ class HttpTokenEndpointSpec extends Specification {
     }
 
     def "wraps a cancelled future from the client"() {
-        given: "a client that hands back a cancelled future, whose get() throws the cancellation unwrapped"
+        given: "a client that hands back a cancelled future"
         def failure = new CancellationException("exchange cancelled")
 
         when:
         create(httpClient: new FailingHttpClient(failure)).refresh("rt", SCOPES)
 
-        then:
+        then: "the original cancellation is in the cause chain; JDK 25 wraps it in a new CancellationException(\"get\")"
         def e = thrown(LineWorksAuthException)
         e.status == 0
         e.error == null
         e.message == "Token request failed"
-        e.cause.is(failure)
+        causes(e).any { it.is(failure) }
     }
 
     def "times out after the request timeout"() {
@@ -948,6 +948,15 @@ class HttpTokenEndpointSpec extends Specification {
     }
 
     // Helpers
+
+    /** Returns the causes of {@code thrown}, nearest first. */
+    static List<Throwable> causes(Throwable thrown) {
+        def chain = []
+        for (def cause = thrown.cause; cause != null && !chain.any { it.is(cause) }; cause = cause.cause) {
+            chain << cause
+        }
+        chain
+    }
 
     /** Calls {@code issue} or {@code refresh} with the given scopes. */
     static IssuedToken exchange(HttpTokenEndpoint endpoint, String call, Set<String> scopes) {

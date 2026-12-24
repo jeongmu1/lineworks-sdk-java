@@ -11,8 +11,12 @@ Status: **work in progress** (0.1.0-SNAPSHOT)
 - `lineworks-spring-boot-starter` — *planned*
 
 ## Requirements
-- Java 17+ (artifacts are compiled for Java 17; newer runtimes such as 21 work too)
+- Java 17+ (artifacts are compiled for Java 17; CI tests on 17, 21 and 25)
 - Building from source also needs JDK 17+
+- Modular (JPMS) applications: the jars are automatic modules, which do not pull in `java.net.http`. Add
+  `requires java.net.http;` to your `module-info.java` (or run with `--add-modules java.net.http`), otherwise the
+  first `LineWorksTokenManager.builder()` call fails with `NoClassDefFoundError: java/net/http/HttpTimeoutException`.
+  Classpath applications, including Spring Boot fat jars, need nothing extra.
 
 ## Quick look
 ```java

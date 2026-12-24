@@ -19,14 +19,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        java: [17, 21]
+        java: [17, 21, 25]
+    # No id-token here: this job runs the PR's build scripts and tests. Sonar gets its OIDC token in its own job.
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -41,17 +41,64 @@ jobs:
           name: test-reports-java-${{ matrix.java }}
           path: "**/build/reports/tests/"
 
+      # Inputs for the sonar job, from one cell only. upload-artifact strips the common ancestor, so the artifact is
+      # rooted at lineworks-auth/build; the sonar job downloads it back there. Add each new module's paths here.
+      - if: matrix.java == 21
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sonar-input
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            lineworks-auth/build/classes/java/main
+            lineworks-auth/build/reports/jacoco/test/jacocoTestReport.xml
+            lineworks-auth/build/test-results/test
+
+  sonar:
+    needs: build
+    # Fork and Dependabot PRs get no OIDC token, so they cannot authenticate.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Full history for new-code detection and blame. This job never runs Gradle or other code from the PR.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sonar-input
+          path: lineworks-auth/build
+      - name: Check analysis inputs
+        # An empty artifact would otherwise upload 0% coverage without failing.
+        run: |
+          test -s lineworks-auth/build/reports/jacoco/test/jacocoTestReport.xml
+          test -n "$(find lineworks-auth/build/classes/java/main -name '*.class' -print -quit)"
+          test -n "$(find lineworks-auth/build/test-results/test -name 'TEST-*.xml' -print -quit)"
       - name: SonarQube authentication
         id: sonar-auth
-        if: matrix.java == 17 && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2
         with:
           export-env: false
       - name: SonarQube analysis
-        if: steps.sonar-auth.outcome == 'success'
-        run: ./gradlew sonar
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
         env:
           SONAR_TOKEN: ${{ steps.sonar-auth.outputs.sonar-token }}
+        # Set here rather than in a properties file, which a PR could change.
+        with:
+          args: >
+            -Dsonar.host.url=https://sonarcloud.io
+            -Dsonar.organization=jeongmu1
+            -Dsonar.projectKey=jeongmu1_lineworks-sdk-java
+            -Dsonar.sources=lineworks-auth/src/main/java
+            -Dsonar.tests=lineworks-auth/src/test/groovy
+            -Dsonar.java.source=17
+            -Dsonar.java.binaries=lineworks-auth/build/classes/java/main
+            -Dsonar.junit.reportPaths=lineworks-auth/build/test-results/test
+            -Dsonar.coverage.jacoco.xmlReportPaths=lineworks-auth/build/reports/jacoco/test/jacocoTestReport.xml
 
   dependency-submission:
     runs-on: ubuntu-latest
@@ -59,6 +106,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
