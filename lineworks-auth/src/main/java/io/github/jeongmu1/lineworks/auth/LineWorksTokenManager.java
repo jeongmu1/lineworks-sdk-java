@@ -124,11 +124,15 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             return endpoint.issue(jwtSigner.sign(), scopes);
         }
 
-        IssuedToken refreshed = endpoint.refresh(previous.refreshToken(), scopes);
-        if (refreshed.refreshToken() != null) return refreshed;
-
-        // Without rotation the server omits refresh_token; keep using the previous one.
-        return new IssuedToken(refreshed.token(), previous.refreshToken());
+        try {
+            IssuedToken refreshed = endpoint.refresh(previous.refreshToken(), scopes);
+            if (refreshed.refreshToken() != null) return refreshed;
+            // Without rotation the server omits refresh_token; keep using the previous one.
+            return new IssuedToken(refreshed.token(), previous.refreshToken());
+        } catch (LineWorksAuthException e) {
+            LOGGER.log(System.Logger.Level.DEBUG, "Token refresh failed; issuing a new token with a JWT", e);
+            return endpoint.issue(jwtSigner.sign(), scopes);
+        }
     }
 
     /** Builder for {@link LineWorksTokenManager}. */

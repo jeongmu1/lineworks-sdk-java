@@ -140,6 +140,33 @@ class LineWorksTokenManagerSpec extends Specification {
         "rt-2"   | "rt-2"   | "has a new refresh_token"
     }
 
+    def "issues a new token with a signed JWT when the refresh fails"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def reissued = issued("at-2", "rt-2", NOW + Duration.ofMinutes(56) + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the token enters the margin and the refresh token is rejected"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> {
+            throw new LineWorksAuthException(401, "unauthorized_client", "Failed to get access token from request.")
+        }
+
+        then:
+        1 * endpoint.issue({ isJwt(it) }, ["bot"] as Set) >> reissued
+        token == reissued.token()
+    }
+
     static boolean isJwt(String value) {
         value.split(/\./).length == 3
     }
