@@ -41,6 +41,17 @@ class LineWorksAuthExceptionSpec extends Specification {
         e.message == "Token request could not be sent"
     }
 
+    def "malformed response keeps the status without an error code"() {
+        when:
+        def e = LineWorksAuthException.malformedResponse(200, "missing access_token")
+
+        then:
+        e.status == 200
+        e.error == null
+        e.cause == null
+        e.message == "Malformed token response (HTTP 200): missing access_token"
+    }
+
     def "is unchecked"() {
         expect:
         RuntimeException.isAssignableFrom(LineWorksAuthException)

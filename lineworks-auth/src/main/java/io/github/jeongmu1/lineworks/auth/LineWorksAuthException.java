@@ -25,9 +25,7 @@ public class LineWorksAuthException extends RuntimeException {
      * @param description the OAuth {@code error_description}, or {@code null} if absent
      */
     public LineWorksAuthException(int status, String error, String description) {
-        super(message(status, error, description));
-        this.status = status;
-        this.error = error;
+        this(status, error, message(status, error, description), null);
     }
 
     /**
@@ -37,9 +35,26 @@ public class LineWorksAuthException extends RuntimeException {
      * @param cause the underlying failure
      */
     public LineWorksAuthException(String message, Throwable cause) {
+        this(0, null, message, cause);
+    }
+
+    private LineWorksAuthException(int status, String error, String message, Throwable cause) {
         super(message, cause);
-        this.status = 0;
-        this.error = null;
+        this.status = status;
+        this.error = error;
+    }
+
+    /**
+     * Creates an exception for a response that cannot be turned into a token, such as a 2xx body without
+     * {@code access_token}. The error is {@code null} because the server reported no error.
+     *
+     * @param status the HTTP status code
+     * @param reason what is wrong with the response; must not contain the response body
+     * @return a new exception
+     */
+    static LineWorksAuthException malformedResponse(int status, String reason) {
+        String message = "Malformed token response (HTTP " + status + "): " + reason;
+        return new LineWorksAuthException(status, null, message, null);
     }
 
     /**

@@ -349,7 +349,7 @@ class HttpTokenEndpointSpec extends Specification {
         def e = thrown(LineWorksAuthException)
         e.status == 200
         e.error == null
-        e.message.contains("malformed token response: " + reason)
+        e.message == "Malformed token response (HTTP 200): " + reason
         !e.message.contains("secret-at")
         e.cause == null
 

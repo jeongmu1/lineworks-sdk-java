@@ -205,7 +205,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
 
     /** A 2xx response that cannot be turned into a token. The body is never included because it may hold tokens. */
     private static LineWorksAuthException malformed(HttpResponse<String> response, String reason) {
-        return new LineWorksAuthException(response.statusCode(), null, "malformed token response: " + reason);
+        return LineWorksAuthException.malformedResponse(response.statusCode(), reason);
     }
 
     private static String encode(Map<String, String> form) {
