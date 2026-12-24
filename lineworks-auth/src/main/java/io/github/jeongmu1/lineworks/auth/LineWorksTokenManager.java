@@ -1,6 +1,6 @@
 package io.github.jeongmu1.lineworks.auth;
 
-import java.net.http.HttpClient;
+import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
@@ -11,8 +11,6 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     static final Duration DEFAULT_MARGIN = Duration.ofMinutes(5);
     static final Duration DEFAULT_SAFETY_MARGIN = Duration.ofSeconds(30);
-    static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(10);
-    static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(5);
 
     private static final System.Logger LOGGER = System.getLogger(LineWorksTokenManager.class.getName());
 
@@ -132,6 +130,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         private TokenEndpoint endpoint;
         private Duration margin = DEFAULT_MARGIN;
         private Duration safetyMargin = DEFAULT_SAFETY_MARGIN;
+        private URI tokenUri = HttpTokenEndpoint.DEFAULT_URI;
+        private Duration connectTimeout = HttpTokenEndpoint.DEFAULT_CONNECT_TIMEOUT;
+        private Duration requestTimeout = HttpTokenEndpoint.DEFAULT_REQUEST_TIMEOUT;
         private Clock clock = Clock.systemUTC();
 
         private Builder(final ServiceAccountCredentials credentials, final Set<String> scopes) {
@@ -162,6 +163,44 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             return this;
         }
 
+        /**
+         * Sets the token endpoint URI. Defaults to {@code https://auth.worksmobile.com/oauth2/v2.0/token}.
+         *
+         * <p>Change it only to route requests through a proxy or to a mock server in tests.
+         *
+         * @param tokenUri the token endpoint URI; must be an absolute http or https URI
+         * @return this builder
+         */
+        public Builder tokenUri(final URI tokenUri) {
+            this.tokenUri = tokenUri;
+            return this;
+        }
+
+        /**
+         * Sets the maximum time to establish a connection to the token endpoint. Defaults to 5 seconds.
+         *
+         * @param connectTimeout the connect timeout; must be positive
+         * @return this builder
+         */
+        public Builder connectTimeout(final Duration connectTimeout) {
+            this.connectTimeout = connectTimeout;
+            return this;
+        }
+
+        /**
+         * Sets the maximum time to wait for a token endpoint response. Defaults to 10 seconds.
+         *
+         * <p>When no usable token is cached, other callers of {@link LineWorksTokenManager#getToken()} wait for the
+         * renewing request, so a long timeout also delays them.
+         *
+         * @param requestTimeout the request timeout; must be positive
+         * @return this builder
+         */
+        public Builder requestTimeout(final Duration requestTimeout) {
+            this.requestTimeout = requestTimeout;
+            return this;
+        }
+
         Builder clock(final Clock clock) {
             this.clock = clock;
             return this;
@@ -179,24 +218,15 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * @return a new token manager
          * @throws NullPointerException if a required value is {@code null}
          * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} is empty, a
-         *     margin is not positive, or {@code margin} is not greater than {@code safetyMargin}
+         *     margin or timeout is not positive, {@code margin} is not greater than {@code safetyMargin}, or
+         *     {@code tokenUri} is not an absolute http or https URI
          */
         public LineWorksTokenManager build() {
             JwtSigner jwtSigner = new JwtSigner(credentials, clock);
-            TokenEndpoint resolved = endpoint != null ? endpoint : defaultEndpoint();
+            TokenEndpoint resolved = endpoint != null
+                    ? endpoint
+                    : HttpTokenEndpoint.create(credentials, tokenUri, connectTimeout, requestTimeout, clock);
             return new LineWorksTokenManager(jwtSigner, resolved, scopes, margin, safetyMargin, clock);
-        }
-
-        private TokenEndpoint defaultEndpoint() {
-            return new HttpTokenEndpoint(
-                    HttpClient.newBuilder()
-                            .connectTimeout(DEFAULT_CONNECT_TIMEOUT)
-                            .build(),
-                    HttpTokenEndpoint.DEFAULT_URI,
-                    credentials.clientId(),
-                    credentials.clientSecret(),
-                    DEFAULT_REQUEST_TIMEOUT,
-                    clock);
         }
     }
 }

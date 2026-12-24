@@ -20,6 +20,8 @@ import java.util.stream.Collectors;
 final class HttpTokenEndpoint implements TokenEndpoint {
 
     static final URI DEFAULT_URI = URI.create("https://auth.worksmobile.com/oauth2/v2.0/token");
+    static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(5);
+    static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(10);
 
     private final HttpClient httpClient;
     private final URI uri;
@@ -36,11 +38,47 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             Duration requestTimeout,
             Clock clock) {
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient must not be null");
-        this.uri = Objects.requireNonNull(uri, "uri must not be null");
+        this.uri = requireHttpUri(uri, "uri");
         this.clientId = Checks.requireText(clientId, "clientId");
         this.clientSecret = Checks.requireText(clientSecret, "clientSecret");
         this.requestTimeout = Checks.requirePositive(requestTimeout, "requestTimeout");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+    }
+
+    /**
+     * Creates an endpoint with its own HTTP client.
+     *
+     * @param credentials the app credentials; only the Client ID and Client Secret are used
+     * @param uri the token endpoint URI
+     * @param connectTimeout the maximum time to establish a connection
+     * @param requestTimeout the maximum time to wait for a response
+     * @param clock the clock used to compute the token expiry
+     * @return a new endpoint
+     * @throws NullPointerException if any argument is {@code null}
+     * @throws IllegalArgumentException if {@code uri} is not an absolute http(s) URI or a timeout is not positive
+     */
+    static HttpTokenEndpoint create(
+            ServiceAccountCredentials credentials,
+            URI uri,
+            Duration connectTimeout,
+            Duration requestTimeout,
+            Clock clock) {
+        Objects.requireNonNull(credentials, "credentials must not be null");
+        requireHttpUri(uri, "tokenUri");
+        HttpClient httpClient = HttpClient.newBuilder()
+                .connectTimeout(Checks.requirePositive(connectTimeout, "connectTimeout"))
+                .build();
+        return new HttpTokenEndpoint(
+                httpClient, uri, credentials.clientId(), credentials.clientSecret(), requestTimeout, clock);
+    }
+
+    private static URI requireHttpUri(URI uri, String name) {
+        Objects.requireNonNull(uri, name + " must not be null");
+        String scheme = uri.getScheme();
+        if (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme)) {
+            throw new IllegalArgumentException(name + " must be an absolute http or https URI");
+        }
+        return uri;
     }
 
     @Override

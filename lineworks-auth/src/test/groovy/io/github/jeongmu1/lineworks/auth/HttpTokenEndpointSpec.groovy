@@ -83,6 +83,74 @@ class HttpTokenEndpointSpec extends Specification {
         Duration.ofSeconds(-1) | "negative"
     }
 
+    def "rejects uri #uri"(String uri) {
+        when:
+        create([uri: URI.create(uri)])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "uri must be an absolute http or https URI"
+
+        where:
+        uri << ["/oauth2/v2.0/token", "ftp://example.com/token"]
+    }
+
+    def "accepts an https uri"() {
+        when:
+        create([uri: URI.create("https://auth.worksmobile.com/oauth2/v2.0/token")])
+
+        then:
+        noExceptionThrown()
+    }
+
+    // Step 1b: factory
+
+    def "create posts to the given uri with the credentials' client id and secret"() {
+        given:
+        respond(200, OK_BODY)
+        def uri = URI.create("http://127.0.0.1:${server.address.port}/token")
+
+        when:
+        def issued = HttpTokenEndpoint.create(
+                TestKeys.credentials(), uri, Duration.ofSeconds(5), Duration.ofSeconds(5), CLOCK).refresh("rt")
+
+        then:
+        form(received.body).client_id == "client-id"
+        form(received.body).client_secret == "client-secret"
+        issued.token().accessToken() == "jp1-access"
+    }
+
+    def "create rejects null #field"(String field) {
+        given:
+        def args = [credentials   : TestKeys.credentials(), tokenUri: TOKEN_URI,
+                    connectTimeout: Duration.ofSeconds(5), requestTimeout: Duration.ofSeconds(5)]
+        args[field] = null
+
+        when:
+        HttpTokenEndpoint.create(args.credentials, args.tokenUri, args.connectTimeout, args.requestTimeout, CLOCK)
+
+        then:
+        def e = thrown(NullPointerException)
+        e.message == "$field must not be null"
+
+        where:
+        field << ["credentials", "tokenUri", "connectTimeout", "requestTimeout"]
+    }
+
+    def "create rejects non-positive connect timeout (#description)"(Duration timeout, String description) {
+        when:
+        HttpTokenEndpoint.create(TestKeys.credentials(), TOKEN_URI, timeout, Duration.ofSeconds(5), CLOCK)
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "connectTimeout must be positive"
+
+        where:
+        timeout                | description
+        Duration.ZERO          | "zero"
+        Duration.ofSeconds(-1) | "negative"
+    }
+
     // Step 2: request
 
     def "issue posts the jwt-bearer form"() {
