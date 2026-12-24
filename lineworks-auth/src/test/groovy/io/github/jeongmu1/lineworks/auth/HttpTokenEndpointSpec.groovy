@@ -1,0 +1,950 @@
+package io.github.jeongmu1.lineworks.auth
+
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
+import java.nio.charset.StandardCharsets
+import java.time.Clock
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
+import java.util.concurrent.CancellationException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import java.util.logging.Handler
+import java.util.logging.Level
+import java.util.logging.LogRecord
+import java.util.logging.Logger
+import java.util.logging.SimpleFormatter
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLParameters
+import spock.lang.Specification
+
+class HttpTokenEndpointSpec extends Specification {
+
+    static final Instant NOW = Instant.parse("2026-12-18T00:00:00Z")
+    static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC)
+    static final URI TOKEN_URI = URI.create("http://127.0.0.1:1/token")
+    static final Set<String> SCOPES = ["bot"] as Set
+    static final Logger JUL_LOGGER = Logger.getLogger(HttpTokenEndpoint.name)
+    static final Map DEFAULTS = [
+            httpClient    : HttpClient.newHttpClient(),
+            uri           : TOKEN_URI,
+            credentials   : TestKeys.credentials(),
+            requestTimeout: Duration.ofSeconds(5),
+            clock         : CLOCK,
+    ]
+
+    static final String OK_BODY =
+            '{"access_token":"jp1-access","refresh_token":"jp1-refresh","scope":"bot","token_type":"Bearer","expires_in":"3600"}'
+    static final String ERROR_BODY =
+            '{"error_description":"client_id or client_secret is not valid.","error":"invalid_request","error_uri":"See document on https://developers.worksmobile.com/docs/auth-oauth"}'
+
+    HttpServer server
+    Map<String, String> received = [:]
+    /** Released in cleanup so a stalled handler from {@link #respondAndStall} lets the server stop. */
+    CountDownLatch stalled = new CountDownLatch(1)
+    List<String> warnings = []
+    Handler warningHandler = new Handler() {
+        @Override
+        void publish(LogRecord record) {
+            if (record.level == Level.WARNING) warnings << new SimpleFormatter().formatMessage(record)
+        }
+
+        @Override
+        void flush() {}
+
+        @Override
+        void close() {}
+    }
+
+    def setup() {
+        JUL_LOGGER.addHandler(warningHandler)
+    }
+
+    def cleanup() {
+        JUL_LOGGER.removeHandler(warningHandler)
+        stalled.countDown()
+        server?.stop(0)
+    }
+
+    // Step 1: constructor validation
+
+    def "rejects null #field"(String field) {
+        when:
+        create([(field): null])
+
+        then:
+        def e = thrown(NullPointerException)
+        e.message == "$field must not be null"
+
+        where:
+        field << ["httpClient", "uri", "credentials", "requestTimeout", "clock"]
+    }
+
+    def "rejects non-positive request timeout (#description)"(Duration timeout, String description) {
+        when:
+        create([requestTimeout: timeout])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "requestTimeout must be positive"
+
+        where:
+        timeout                | description
+        Duration.ZERO          | "zero"
+        Duration.ofSeconds(-1) | "negative"
+    }
+
+    def "rejects a request timeout too large for milliseconds"() {
+        when:
+        create([requestTimeout: Duration.ofSeconds(Long.MAX_VALUE)])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "requestTimeout is too large"
+    }
+
+    def "accepts the largest request timeout in milliseconds"() {
+        when:
+        create([requestTimeout: Duration.ofMillis(Long.MAX_VALUE)])
+
+        then:
+        noExceptionThrown()
+    }
+
+    def "rejects plain http to the non-loopback host #uri"(String uri) {
+        when:
+        create([uri: URI.create(uri)])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "uri must use https unless it points to a loopback host"
+
+        where:
+        uri << ["http://example.com/token", "http://10.0.0.1/token", "http://127.example.com/token"]
+    }
+
+    def "accepts plain http to the loopback host #uri"(String uri) {
+        when:
+        create([uri: URI.create(uri)])
+
+        then:
+        noExceptionThrown()
+
+        where:
+        uri << ["http://localhost:8080/token", "http://LOCALHOST/token", "http://127.0.0.1:1/token",
+                "http://[::1]:8080/token"]
+    }
+
+    def "rejects uri #uri"(String uri) {
+        when:
+        create([uri: URI.create(uri)])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "uri must be an absolute http or https URI"
+
+        where:
+        uri << ["/oauth2/v2.0/token", "ftp://example.com/token", "http:token", "http:///token"]
+    }
+
+    def "accepts an https uri"() {
+        when:
+        create([uri: URI.create("https://auth.worksmobile.com/oauth2/v2.0/token")])
+
+        then:
+        noExceptionThrown()
+    }
+
+    // Step 1b: factory
+
+    def "create posts to the given uri with the credentials' client id and secret"() {
+        given:
+        respond(200, OK_BODY)
+        def uri = URI.create("http://127.0.0.1:${server.address.port}/token")
+
+        when:
+        def issued = HttpTokenEndpoint.create(
+                TestKeys.credentials(), uri, Duration.ofSeconds(5), Duration.ofSeconds(5), CLOCK).refresh("rt", SCOPES)
+
+        then:
+        form(received.body).client_id == "client-id"
+        form(received.body).client_secret == "client-secret"
+        issued.token().accessToken() == "jp1-access"
+    }
+
+    def "withHttpClient rejects a client that follows redirects (#redirect)"(HttpClient.Redirect redirect) {
+        given:
+        def httpClient = HttpClient.newBuilder().followRedirects(redirect).build()
+
+        when:
+        HttpTokenEndpoint.withHttpClient(TestKeys.credentials(), TOKEN_URI, httpClient, Duration.ofSeconds(5), CLOCK)
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "httpClient must not follow redirects: a redirect would resend the client secret and tokens"
+
+        where:
+        redirect << [HttpClient.Redirect.NORMAL, HttpClient.Redirect.ALWAYS]
+    }
+
+    def "withHttpClient accepts a client that never follows redirects"() {
+        given:
+        def httpClient = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build()
+
+        when:
+        HttpTokenEndpoint.withHttpClient(TestKeys.credentials(), TOKEN_URI, httpClient, Duration.ofSeconds(5), CLOCK)
+
+        then:
+        noExceptionThrown()
+    }
+
+    def "create rejects null #field"(String field) {
+        given:
+        def args = [credentials   : TestKeys.credentials(), tokenUri: TOKEN_URI,
+                    connectTimeout: Duration.ofSeconds(5), requestTimeout: Duration.ofSeconds(5)]
+        args[field] = null
+
+        when:
+        HttpTokenEndpoint.create(args.credentials, args.tokenUri, args.connectTimeout, args.requestTimeout, CLOCK)
+
+        then:
+        def e = thrown(NullPointerException)
+        e.message == "$field must not be null"
+
+        where:
+        field << ["credentials", "tokenUri", "connectTimeout", "requestTimeout"]
+    }
+
+    def "create rejects non-positive connect timeout (#description)"(Duration timeout, String description) {
+        when:
+        HttpTokenEndpoint.create(TestKeys.credentials(), TOKEN_URI, timeout, Duration.ofSeconds(5), CLOCK)
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "connectTimeout must be positive"
+
+        where:
+        timeout                | description
+        Duration.ZERO          | "zero"
+        Duration.ofSeconds(-1) | "negative"
+    }
+
+    // Step 2: request
+
+    def "issue posts the jwt-bearer form"() {
+        given:
+        respond(200, OK_BODY)
+
+        when:
+        endpoint().issue("signed-jwt", ["bot", "bot.read"] as LinkedHashSet)
+
+        then:
+        received.method == "POST"
+        form(received.body) == [
+                assertion    : "signed-jwt",
+                grant_type   : "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                client_id    : "client-id",
+                client_secret: "client-secret",
+                scope        : "bot bot.read",
+        ]
+    }
+
+    def "refresh posts the refresh_token form"() {
+        given:
+        respond(200, OK_BODY)
+
+        when:
+        endpoint().refresh("old-refresh-token", SCOPES)
+
+        then:
+        received.method == "POST"
+        form(received.body) == [
+                refresh_token: "old-refresh-token",
+                grant_type   : "refresh_token",
+                client_id    : "client-id",
+                client_secret: "client-secret",
+        ]
+    }
+
+    def "sends form content type"() {
+        given:
+        respond(200, OK_BODY)
+
+        when:
+        endpoint().refresh("rt", SCOPES)
+
+        then:
+        received.contentType == "application/x-www-form-urlencoded"
+    }
+
+    def "url-encodes form values"() {
+        given:
+        respond(200, OK_BODY)
+
+        when:
+        endpoint().issue("a+b=c&d e", ["bot"] as Set)
+
+        then:
+        !received.body.contains("a+b=c&d e")
+        form(received.body).assertion == "a+b=c&d e"
+    }
+
+    // Step 3: success response
+
+    def "parses the real token response"() {
+        given:
+        respond(200, OK_BODY)
+
+        when:
+        def issued = endpoint().issue("jwt", ["bot"] as Set)
+
+        then:
+        issued.token().accessToken() == "jp1-access"
+        issued.refreshToken() == "jp1-refresh"
+        issued.token().scopes() == ["bot"] as Set
+        issued.token().expiresAt() == NOW.plusSeconds(3600)
+    }
+
+    def "accepts expires_in as #description"(String expiresIn, String description) {
+        given:
+        respond(200, '{"access_token":"at","expires_in":' + expiresIn + '}')
+
+        expect:
+        endpoint().refresh("rt", SCOPES).token().expiresAt() == NOW.plusSeconds(3600)
+
+        where:
+        expiresIn | description
+        '"3600"'  | "string"
+        '3600'    | "number"
+    }
+
+    def "#call rejects a token that expired #description"(String call, long elapsed, String description) {
+        given: "expires_in of 1 second, and a clock that moves forward while the server handles the request"
+        def now = new AtomicReference<Instant>(NOW)
+        def clock = new Clock() {
+            @Override ZoneId getZone() { ZoneOffset.UTC }
+            @Override Clock withZone(ZoneId zone) { this }
+            @Override Instant instant() { now.get() }
+        }
+        respond(200, '{"access_token":"at","scope":"bot","expires_in":"1"}', Duration.ZERO) {
+            now.set(NOW.plusSeconds(elapsed))
+        }
+
+        when:
+        exchange(create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock), call, SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 200
+        e.message == "Malformed token response (HTTP 200): token expired before the response was read"
+
+        where:
+        call      | elapsed | description
+        "issue"   | 1       | "exactly when the response arrived"
+        "issue"   | 2       | "before the response arrived"
+        "refresh" | 1       | "exactly when the response arrived"
+        "refresh" | 2       | "before the response arrived"
+    }
+
+    def "#call counts the expiry from when the request is sent, not from when the response arrives"(String call) {
+        given: "a clock that moves 5 seconds forward while the server handles the request"
+        def now = new AtomicReference<Instant>(NOW)
+        def clock = new Clock() {
+            @Override ZoneId getZone() { ZoneOffset.UTC }
+            @Override Clock withZone(ZoneId zone) { this }
+            @Override Instant instant() { now.get() }
+        }
+        respond(200, OK_BODY, Duration.ZERO) { now.set(NOW.plusSeconds(5)) }
+
+        when:
+        def issued = exchange(
+                create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), clock: clock), call, SCOPES)
+
+        then:
+        issued.token().expiresAt() == NOW.plusSeconds(3600)
+
+        where:
+        call << ["issue", "refresh"]
+    }
+
+    def "refresh token is null when the response #description"(String refreshToken, String description) {
+        given:
+        def field = refreshToken == null ? '' : ',"refresh_token":' + refreshToken
+        respond(200, '{"access_token":"at","scope":"bot","expires_in":"3600"' + field + '}')
+
+        expect:
+        endpoint().refresh("rt", SCOPES).refreshToken() == null
+
+        where:
+        refreshToken | description
+        null         | "omits it"
+        '""'         | "sends it empty"
+        '"  "'       | "sends it blank"
+        '123'        | "sends a non-string"
+    }
+
+    def "splits a space-separated scope"() {
+        given:
+        respond(200, '{"access_token":"at","scope":"bot  bot.read","expires_in":"3600"}')
+
+        expect:
+        endpoint().refresh("rt", SCOPES).token().scopes() == ["bot", "bot.read"] as Set
+    }
+
+    def "#call uses the requested scopes without a warning when the response #description"(
+            String call, String scope, String description) {
+        given:
+        def field = scope == null ? '' : ',"scope":' + scope
+        respond(200, '{"access_token":"at","expires_in":"3600"' + field + '}')
+        def requested = ["bot", "user.read"] as Set
+
+        when:
+        def issued = exchange(endpoint(), call, requested)
+
+        then:
+        issued.token().scopes() == requested
+        warnings.isEmpty()
+
+        where:
+        call      | scope  | description
+        "issue"   | null   | "omits scope"
+        "issue"   | '""'   | "sends an empty scope"
+        "issue"   | '"  "' | "sends a blank scope"
+        "issue"   | '123'  | "sends a non-string scope"
+        "refresh" | null   | "omits scope"
+        "refresh" | '""'   | "sends an empty scope"
+        "refresh" | '"  "' | "sends a blank scope"
+        "refresh" | '123'  | "sends a non-string scope"
+    }
+
+    def "#call keeps the granted scopes and warns when they differ from the #basis ones"(String call, String basis) {
+        given:
+        respond(200, '{"access_token":"at","expires_in":"3600","scope":"bot user.read"}')
+
+        when:
+        def issued = exchange(endpoint(), call, ["bot"] as Set)
+
+        then:
+        issued.token().scopes() == ["bot", "user.read"] as Set
+        warnings == ["Granted scopes differ from " + basis + " scopes (2 granted, 1 " + basis + ")"]
+
+        where:
+        call      | basis
+        "issue"   | "requested"
+        "refresh" | "previously granted"
+    }
+
+    def "never logs scope values, even a token an earlier response repeated as a scope"() {
+        given: "a first response that repeats its own access token as a scope"
+        respond(200, '{"access_token":"at-1-secret","refresh_token":"rt-1","expires_in":"3600",'
+                + '"scope":"bot at-1-secret client-secret"}')
+        def first = endpoint().issue("jwt", ["bot"] as Set)
+        server.stop(0)
+
+        and: "a refresh, with the scopes the first token was granted, that grants different scopes"
+        respond(200, '{"access_token":"at-2","expires_in":"3600","scope":"bot user.read"}')
+
+        when:
+        endpoint().refresh("rt-1", first.token().scopes())
+
+        then: "the token keeps the scopes as granted"
+        first.token().scopes() == ["bot", "at-1-secret", "client-secret"] as Set
+
+        and: "both warnings give counts only"
+        warnings == ["Granted scopes differ from requested scopes (3 granted, 1 requested)",
+                     "Granted scopes differ from previously granted scopes (2 granted, 3 previously granted)"]
+        warnings.every { !it.contains("secret") }
+    }
+
+    def "#call does not warn when the granted scopes match in a different order"(String call) {
+        given:
+        respond(200, '{"access_token":"at","expires_in":"3600","scope":"user.read bot"}')
+
+        when:
+        exchange(endpoint(), call, ["bot", "user.read"] as LinkedHashSet)
+
+        then:
+        warnings.isEmpty()
+
+        where:
+        call << ["issue", "refresh"]
+    }
+
+    def "#call rejects null scopes"(String call) {
+        when:
+        exchange(create(), call, null)
+
+        then:
+        def e = thrown(NullPointerException)
+        e.message == "scopes must not be null"
+
+        where:
+        call << ["issue", "refresh"]
+    }
+
+    def "rejects a 2xx response that is #description"(String body, String reason, String description) {
+        given:
+        respond(200, body)
+
+        when:
+        endpoint().refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 200
+        e.error == null
+        e.message == "Malformed token response (HTTP 200): " + reason
+        !e.message.contains("secret-at")
+        e.cause == null
+
+        where:
+        body                                            | reason                      | description
+        'not json'                                      | "body is not a JSON object" | "not JSON"
+        '{"expires_in":"3600"}'                         | "missing access_token"      | "missing access_token"
+        '{"access_token":"","expires_in":"3600"}'       | "missing access_token"      | "blank access_token"
+        '{"access_token":"secret-at"}'                  | "missing expires_in"        | "missing expires_in"
+        '{"access_token":"secret-at","expires_in":"x"}' | "invalid expires_in"        | "non-numeric expires_in"
+        '{"access_token":"secret-at","expires_in":0}'   | "invalid expires_in"        | "zero expires_in"
+        '{"access_token":"secret-at","expires_in":9223372036854775807}' | "invalid expires_in" | "overflowing expires_in"
+        '{"access_token":"secret-at","expires_in":32000000000000000}'   | "invalid expires_in" | "expires_in past Instant.MAX"
+    }
+
+    // Step 4: error response
+
+    def "maps the real error response"() {
+        given:
+        respond(400, ERROR_BODY)
+
+        when:
+        endpoint().issue("jwt", ["bot"] as Set)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 400
+        e.error == "invalid_request"
+        e.message == "Token request failed with HTTP 400: invalid_request (client_id or client_secret is not valid.)"
+    }
+
+    def "keeps only the status for a non-JSON error body"() {
+        given:
+        respond(502, "<html>Bad Gateway</html>")
+
+        when:
+        endpoint().refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 502
+        e.error == null
+        e.message == "Token request failed with HTTP 502"
+    }
+
+    def "#call masks the sent #field when the error response echoes it"(String call, String field, String sent) {
+        given: "an error response that repeats the rejected value in both fields"
+        respond(400, '{"error":"bad ' + sent + '","error_description":"rejected ' + sent + '"}')
+
+        when:
+        call == "issue"
+                ? endpoint().issue("eyJ-assertion-value", SCOPES)
+                : endpoint().refresh("jp1-refresh-value", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.error == "bad ***"
+        e.message == "Token request failed with HTTP 400: bad *** (rejected ***)"
+
+        where:
+        call      | field           | sent
+        "issue"   | "client_secret" | "client-secret"
+        "issue"   | "assertion"     | "eyJ-assertion-value"
+        "refresh" | "client_secret" | "client-secret"
+        "refresh" | "refresh_token" | "jp1-refresh-value"
+    }
+
+    def "masks a secret that contains another secret"() {
+        given: "a refresh token that contains the client secret, echoed in both error fields"
+        respond(400, '{"error":"bad xxabcyy","error_description":"rejected xxabcyy"}')
+        def credentials = new ServiceAccountCredentials("client-id", "abc", "sa@example", TestKeys.pkcs8Pem())
+        def endpoint = create(
+                uri: URI.create("http://127.0.0.1:${server.address.port}/token"), credentials: credentials)
+
+        when:
+        endpoint.refresh("xxabcyy", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.error == "bad ***"
+        e.message == "Token request failed with HTTP 400: bad *** (rejected ***)"
+    }
+
+    def "#call masks the form-encoded #field when the error response echoes it"(String call, String field) {
+        given: "a secret that changes when form-encoded, echoed encoded in both error fields"
+        def secret = "a+b/c="
+        def encoded = URLEncoder.encode(secret, StandardCharsets.UTF_8)
+        respond(400, '{"error":"bad ' + encoded + '","error_description":"rejected ' + encoded + '"}')
+        def credentials = field == "client_secret"
+                ? new ServiceAccountCredentials("client-id", secret, "sa@example", TestKeys.pkcs8Pem())
+                : TestKeys.credentials()
+        def endpoint = create(
+                uri: URI.create("http://127.0.0.1:${server.address.port}/token"), credentials: credentials)
+
+        when:
+        call == "issue"
+                ? endpoint.issue("jwt", SCOPES)
+                : endpoint.refresh(field == "refresh_token" ? secret : "rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        encoded != secret
+        e.error == "bad ***"
+        e.message == "Token request failed with HTTP 400: bad *** (rejected ***)"
+        !e.message.contains(encoded)
+        !e.message.contains(secret)
+
+        where:
+        call      | field
+        "issue"   | "client_secret"
+        "refresh" | "client_secret"
+        "refresh" | "refresh_token"
+    }
+
+    // Step 5: transport failures
+
+    def "wraps a refused connection"() {
+        when:
+        create().refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 0
+        e.error == null
+        e.message == "Token request could not be sent"
+        e.cause instanceof IOException
+    }
+
+    def "rejects a response body larger than the limit"() {
+        given:
+        respond(200, "x" * (HttpTokenEndpoint.MAX_RESPONSE_BYTES + 1))
+
+        when:
+        endpoint().refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 200
+        e.message == "Malformed token response (HTTP 200): body exceeds 65536 bytes"
+    }
+
+    def "keeps the status of an error response larger than the limit"() {
+        given: "a proxy error page that repeats the request"
+        respond(403, "x" * HttpTokenEndpoint.MAX_RESPONSE_BYTES + "client-secret")
+
+        when:
+        endpoint().refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 403
+        e.error == null
+        e.message == "Token request failed with HTTP 403"
+    }
+
+    def "stops reading a chunked body once it passes the limit and keeps the status #status"(
+            int status, String message) {
+        given: "a body without Content-Length that passes the limit, then stalls without ending"
+        respondChunkedAndStall(status, HttpTokenEndpoint.MAX_RESPONSE_BYTES + 1)
+
+        when:
+        long started = System.nanoTime()
+        endpoint(Duration.ofSeconds(5)).refresh("rt", SCOPES)
+
+        then: "it stops at the limit instead of waiting for the body to end until the timeout"
+        def e = thrown(LineWorksAuthException)
+        e.status == status
+        e.error == null
+        e.message == message
+        Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(2)
+
+        where:
+        status | message
+        200    | "Malformed token response (HTTP 200): body exceeds 65536 bytes"
+        403    | "Token request failed with HTTP 403"
+    }
+
+    def "rejects a declared Content-Length larger than the limit without reading the body"() {
+        given: "a server that declares a large body, sends one byte, then stalls"
+        respondDeclaringAndStall(200, HttpTokenEndpoint.MAX_RESPONSE_BYTES + 1)
+
+        when:
+        long started = System.nanoTime()
+        endpoint(Duration.ofSeconds(5)).refresh("rt", SCOPES)
+
+        then: "it stops at the headers instead of waiting for the body until the timeout"
+        def e = thrown(LineWorksAuthException)
+        e.status == 200
+        e.message == "Malformed token response (HTTP 200): body exceeds 65536 bytes"
+        Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(2)
+    }
+
+    def "accepts a response body of exactly the limit"() {
+        given: "a valid token response padded with whitespace to the limit"
+        def padding = " " * (HttpTokenEndpoint.MAX_RESPONSE_BYTES - OK_BODY.length())
+        respond(200, "{" + padding + OK_BODY.substring(1))
+
+        when:
+        def issued = endpoint().refresh("rt", SCOPES)
+
+        then:
+        issued.token().accessToken() == "jp1-access"
+    }
+
+    def "wraps a runtime failure from the client"() {
+        given: "a client whose exchange fails with a runtime exception, as a throwing cookie handler would"
+        def failure = new IllegalStateException("cookie handler failed")
+
+        when:
+        create(httpClient: new FailingHttpClient(failure)).refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 0
+        e.error == null
+        e.message == "Token request failed"
+        e.cause.is(failure)
+    }
+
+    def "wraps a runtime failure the client throws before returning a future"() {
+        given: "a client whose executor rejects the exchange, so sendAsync throws instead of returning a future"
+        def failure = new RejectedExecutionException("executor is shut down")
+
+        when:
+        create(httpClient: new FailingHttpClient(failure, true)).refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 0
+        e.error == null
+        e.message == "Token request failed"
+        e.cause.is(failure)
+    }
+
+    def "wraps a cancelled future from the client"() {
+        given: "a client that hands back a cancelled future, whose get() throws the cancellation unwrapped"
+        def failure = new CancellationException("exchange cancelled")
+
+        when:
+        create(httpClient: new FailingHttpClient(failure)).refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 0
+        e.error == null
+        e.message == "Token request failed"
+        e.cause.is(failure)
+    }
+
+    def "times out after the request timeout"() {
+        given:
+        respond(200, OK_BODY, Duration.ofSeconds(1))
+
+        when:
+        endpoint(Duration.ofMillis(200)).refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 0
+        e.message == "Token request timed out after PT0.2S"
+        e.cause instanceof HttpTimeoutException
+    }
+
+    def "times out when the body stalls after the headers"() {
+        given: "a server that sends the headers and part of the body, then stalls"
+        respondAndStall()
+
+        when:
+        long started = System.nanoTime()
+        endpoint(Duration.ofMillis(200)).refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 0
+        e.message == "Token request timed out after PT0.2S"
+        e.cause instanceof HttpTimeoutException
+        // The endpoint's own deadline fired, not the client's header timeout ("request timed out").
+        e.cause.message == "Response not complete within PT0.2S"
+        Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(2)
+    }
+
+    def "restores the interrupt flag"() {
+        given:
+        respond(200, OK_BODY)
+        def endpoint = endpoint()
+
+        when:
+        Thread.currentThread().interrupt()
+        endpoint.refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.message == "Token request was interrupted"
+        e.cause instanceof InterruptedException
+        Thread.interrupted()
+    }
+
+    // Helpers
+
+    /** Calls {@code issue} or {@code refresh} with the given scopes. */
+    static IssuedToken exchange(HttpTokenEndpoint endpoint, String call, Set<String> scopes) {
+        call == "issue" ? endpoint.issue("jwt", scopes) : endpoint.refresh("rt", scopes)
+    }
+
+    /** Creates an endpoint from {@link #DEFAULTS}, replacing the given arguments. */
+    static HttpTokenEndpoint create(Map overrides = [:]) {
+        def args = DEFAULTS + overrides
+        new HttpTokenEndpoint(args.httpClient, args.uri, args.credentials, args.requestTimeout, args.clock)
+    }
+
+    /** Creates an endpoint that calls the server started by {@link #respond}. */
+    HttpTokenEndpoint endpoint(Duration timeout = Duration.ofSeconds(5)) {
+        create(uri: URI.create("http://127.0.0.1:${server.address.port}/token"), requestTimeout: timeout)
+    }
+
+    /** Starts a server that records the request and answers with the given status and body after {@code delay}. */
+    void respond(int status, String body, Duration delay = Duration.ZERO, Closure onRequest = {}) {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/token") { HttpExchange exchange ->
+            Thread.sleep(delay.toMillis())
+            onRequest()
+            received.method = exchange.requestMethod
+            received.contentType = exchange.requestHeaders.getFirst("Content-Type")
+            received.body = new String(exchange.requestBody.readAllBytes(), StandardCharsets.UTF_8)
+            def bytes = body.getBytes(StandardCharsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(status, bytes.length)
+            exchange.responseBody.withCloseable { it.write(bytes) }
+        }
+        server.start()
+    }
+
+    /**
+     * Starts a server that sends {@code length} bytes chunked, without Content-Length, in 8 KiB writes, then stalls
+     * without ending the body until the spec ends.
+     */
+    void respondChunkedAndStall(int status, int length) {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/token") { HttpExchange exchange ->
+            exchange.requestBody.readAllBytes()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            // A length of 0 makes HttpServer send the body chunked.
+            exchange.sendResponseHeaders(status, 0)
+            def chunk = ("x" * 8192).getBytes(StandardCharsets.UTF_8)
+            try {
+                for (int sent = 0; sent < length; sent += chunk.length) {
+                    exchange.responseBody.write(chunk, 0, Math.min(chunk.length, length - sent))
+                    exchange.responseBody.flush()
+                }
+                stalled.await(5, TimeUnit.SECONDS)
+                exchange.close()
+            } catch (IOException ignored) {
+                // The client may close the connection once it passes the limit.
+            }
+        }
+        server.start()
+    }
+
+    /** Starts a server that sends the headers and the first byte of a body, then stalls until the spec ends. */
+    void respondAndStall() {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/token") { HttpExchange exchange ->
+            exchange.requestBody.readAllBytes()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.write("{".getBytes(StandardCharsets.UTF_8))
+            exchange.responseBody.flush()
+            stalled.await(5, TimeUnit.SECONDS)
+            exchange.close()
+        }
+        server.start()
+    }
+
+    /**
+     * A client whose every exchange fails with the given failure: as a failed future, or thrown from
+     * {@code sendAsync} itself when {@code thrown} is set. A Groovy map coercion cannot stand in here: its proxy is
+     * defined in the java.net.http class loader, which cannot see Groovy.
+     */
+    static class FailingHttpClient extends HttpClient {
+        final Throwable failure
+        final boolean thrown
+
+        FailingHttpClient(Throwable failure, boolean thrown = false) {
+            this.failure = failure
+            this.thrown = thrown
+        }
+
+        @Override
+        <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+            fail()
+        }
+
+        @Override
+        <T> CompletableFuture<HttpResponse<T>> sendAsync(
+                HttpRequest request, HttpResponse.BodyHandler<T> handler, HttpResponse.PushPromiseHandler<T> push) {
+            fail()
+        }
+
+        private <T> CompletableFuture<T> fail() {
+            if (thrown) {
+                throw failure
+            }
+            CompletableFuture.failedFuture(failure)
+        }
+
+        @Override
+        <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+            throw new UnsupportedOperationException()
+        }
+
+        @Override Optional<CookieHandler> cookieHandler() { Optional.empty() }
+        @Override Optional<Duration> connectTimeout() { Optional.empty() }
+        @Override HttpClient.Redirect followRedirects() { HttpClient.Redirect.NEVER }
+        @Override Optional<ProxySelector> proxy() { Optional.empty() }
+        @Override SSLContext sslContext() { SSLContext.getDefault() }
+        @Override SSLParameters sslParameters() { new SSLParameters() }
+        @Override Optional<Authenticator> authenticator() { Optional.empty() }
+        @Override HttpClient.Version version() { HttpClient.Version.HTTP_1_1 }
+        @Override Optional<Executor> executor() { Optional.empty() }
+    }
+
+    /** Starts a server that declares a body of {@code length} bytes, sends one byte, then stalls until the spec ends. */
+    void respondDeclaringAndStall(int status, long length) {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/token") { HttpExchange exchange ->
+            exchange.requestBody.readAllBytes()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(status, length)
+            exchange.responseBody.write("{".getBytes(StandardCharsets.UTF_8))
+            exchange.responseBody.flush()
+            stalled.await(5, TimeUnit.SECONDS)
+            exchange.close()
+        }
+        server.start()
+    }
+
+    /** Decodes an application/x-www-form-urlencoded body. */
+    static Map<String, String> form(String body) {
+        body.split("&").collectEntries { pair ->
+            def (k, v) = pair.split("=", 2)
+            [(URLDecoder.decode(k, StandardCharsets.UTF_8)): URLDecoder.decode(v, StandardCharsets.UTF_8)]
+        }
+    }
+}

@@ -20,13 +20,16 @@ ServiceAccountCredentials credentials = new ServiceAccountCredentials(
         System.getenv("LW_CLIENT_ID"),
         System.getenv("LW_CLIENT_SECRET"),
         System.getenv("LW_SERVICE_ACCOUNT_ID"),
-        PrivateKeys.fromPath(Path.of(System.getenv("LW_PRIVATE_KEY_PATH"))));
+        Files.readString(Path.of(System.getenv("LW_PRIVATE_KEY_PATH")))); // PKCS#8 PEM from the Developer Console
 
-TokenProvider tokens = ServiceAccountTokenProvider.builder(credentials)
-        .scopes("bot")
-        .build();
+// Create once and share: it caches the token and renews it before expiry. Thread-safe.
+LineWorksTokenManager tokens = LineWorksTokenManager.builder(credentials, Set.of("bot")).build();
 
-String authorization = tokens.getToken().authorizationHeader(); // "Bearer ..."
+AccessToken token = tokens.getToken();
+String authorization = token.authorizationHeader(); // "Bearer ..."
+
+// If the API answers 401 for this token, report it so the next getToken() renews it.
+tokens.invalidate(token);
 ```
 
 ## License
