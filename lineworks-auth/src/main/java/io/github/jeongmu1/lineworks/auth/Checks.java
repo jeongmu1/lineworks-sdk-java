@@ -59,6 +59,17 @@ final class Checks {
     }
 
     /**
+     * Returns whether text is empty or only whitespace, as defined by {@link #isSpace(int)}. Unlike
+     * {@link String#isBlank()}, a no-break space or a byte order mark alone is blank too.
+     *
+     * @param text the text to test
+     * @return {@code true} if it has no character other than whitespace
+     */
+    static boolean isBlank(String text) {
+        return text.codePoints().allMatch(Checks::isSpace);
+    }
+
+    /**
      * Requires a non-null string that has a character other than whitespace, as defined by {@link #isSpace(int)}.
      *
      * @param value the value to check
@@ -69,7 +80,7 @@ final class Checks {
      */
     static String requireText(String value, String name) {
         Objects.requireNonNull(value, name + " must not be null");
-        if (value.codePoints().allMatch(Checks::isSpace)) {
+        if (isBlank(value)) {
             throw new IllegalArgumentException(name + " must not be blank");
         }
         return value;

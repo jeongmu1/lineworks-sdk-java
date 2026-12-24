@@ -491,6 +491,8 @@ class HttpTokenEndpointSpec extends Specification {
         null         | "omits it"
         '""'         | "sends it empty"
         '"  "'       | "sends it blank"
+        '"\\uFEFF"'   | "sends only a BOM"
+        '"\\u00A0 "'  | "sends only a no-break space"
         '123'        | "sends a non-string"
     }
 
@@ -550,10 +552,12 @@ class HttpTokenEndpointSpec extends Specification {
         "issue"   | null   | "omits scope"
         "issue"   | '""'   | "sends an empty scope"
         "issue"   | '"  "' | "sends a blank scope"
+        "issue"   | '"\\uFEFF\\u00A0"' | "sends a BOM and a no-break space as scope"
         "issue"   | '123'  | "sends a non-string scope"
         "refresh" | null   | "omits scope"
         "refresh" | '""'   | "sends an empty scope"
         "refresh" | '"  "' | "sends a blank scope"
+        "refresh" | '"\\uFEFF\\u00A0"' | "sends a BOM and a no-break space as scope"
         "refresh" | '123'  | "sends a non-string scope"
     }
 
@@ -643,6 +647,8 @@ class HttpTokenEndpointSpec extends Specification {
         'not json'                                      | "body is not a JSON object" | "not JSON"
         '{"expires_in":"3600"}'                         | "missing access_token"      | "missing access_token"
         '{"access_token":"","expires_in":"3600"}'       | "missing access_token"      | "blank access_token"
+        '{"access_token":"\\uFEFF","expires_in":"3600"}' | "missing access_token"    | "BOM-only access_token"
+        '{"access_token":"\\u00A0\\u3000","expires_in":"3600"}' | "missing access_token" | "Unicode-space-only access_token"
         '{"access_token":"secret-at"}'                  | "missing expires_in"        | "missing expires_in"
         '{"access_token":"secret-at","expires_in":"x"}' | "invalid expires_in"        | "non-numeric expires_in"
         '{"access_token":"secret-at","expires_in":0}'   | "invalid expires_in"        | "zero expires_in"
