@@ -23,7 +23,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * </ol>
  *
  * <p>Only one renewal runs at a time. While it runs, other callers get the cached token if it is outside the safety
- * margin, and wait for the renewal otherwise.
+ * margin, and wait for the renewal otherwise. Callers that waited get its outcome: if it failed, they get the same
+ * exception without sending another request, and the next call tries again.
  *
  * <p>Create one instance per app and share it. Do not share its refresh token with other instances or servers: with
  * Refresh Token Rotation off, each refresh revokes the access token previously refreshed from the same refresh token.
@@ -49,6 +50,11 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     private volatile TokenState state;
 
     private boolean marginWarned;
+
+    // The latest renewal failure; written only under lock. Each failure is a new exception, so a different reference
+    // after waiting for the lock means a renewal failed meanwhile. Volatile because getToken() reads it before waiting.
+    @SuppressWarnings("java:S3077")
+    private volatile RuntimeException lastFailure;
 
     private final JwtSigner jwtSigner;
     private final TokenEndpoint endpoint;
@@ -100,6 +106,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     public AccessToken getToken() {
         TokenState current = state;
         if (isFresh(current)) return current.issued().token();
+        // Read before waiting: a failure stored after this point ended a renewal this call waited for.
+        RuntimeException failureSeen = lastFailure;
 
         if (isUsable(current)) {
             if (!lock.tryLock()) return current.issued().token();
@@ -109,9 +117,19 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         try {
             TokenState latest = state;
             if (isFresh(latest)) return latest.issued().token();
+            // Share the failure instead of sending the same request again: during an outage, each waiting caller
+            // would otherwise retry in turn, and the last one would wait for all of them.
+            RuntimeException failure = lastFailure;
+            if (failure != failureSeen) throw failure;
 
             IssuedToken previous = latest == null ? null : latest.issued();
-            IssuedToken renewed = renew(previous);
+            IssuedToken renewed;
+            try {
+                renewed = renew(previous);
+            } catch (RuntimeException e) {
+                lastFailure = e;
+                throw e;
+            }
             // renew() hands back the cached token when every renewal failed; nothing new to store or check.
             if (renewed == previous) return previous.token();
 

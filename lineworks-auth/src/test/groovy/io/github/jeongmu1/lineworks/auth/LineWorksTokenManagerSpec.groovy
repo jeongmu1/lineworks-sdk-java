@@ -690,6 +690,58 @@ class LineWorksTokenManagerSpec extends Specification {
         8       | _
     }
 
+    def "shares a failed first issue among #threads callers waiting for it, then retries on the next call"(
+            int threads) {
+        given:
+        def failure = new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+        def recovered = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def issueCalls = new AtomicInteger()
+        LineWorksTokenManager manager
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    if (issueCalls.incrementAndGet() > 1) return recovered
+                    // Fail only once every other caller is queued on the lock, so they all wait for this request.
+                    awaitQueued(manager, threads - 1)
+                    throw failure
+                },
+                refresh: { String refreshToken, Set<String> requested -> throw new IllegalStateException("unexpected refresh") }
+        ] as TokenEndpoint
+        manager = create([endpoint: endpoint, clock: CLOCK])
+
+        when:
+        def outcomes = runTogether(threads, {}) {
+            try {
+                manager.getToken()
+            } catch (LineWorksAuthException e) {
+                e
+            }
+        }
+
+        then: "one request, and every caller gets its failure"
+        issueCalls.get() == 1
+        outcomes.every { it.is(failure) }
+
+        when: "the next call tries again"
+        def token = manager.getToken()
+
+        then:
+        issueCalls.get() == 2
+        token == recovered.token()
+
+        where:
+        threads | _
+        2       | _
+        8       | _
+    }
+
+    /** Waits until {@code count} threads are queued on the manager's lock, up to 5 seconds. */
+    static void awaitQueued(LineWorksTokenManager manager, int count) {
+        def deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (manager.@lock.queueLength < count && System.nanoTime() < deadline) {
+            Thread.sleep(10)
+        }
+    }
+
     /** Starts {@code threads} callers at once and returns their results; {@code register} runs before the start. */
     static List runTogether(int threads, Closure register, Closure call) {
         def pool = Executors.newFixedThreadPool(threads)
