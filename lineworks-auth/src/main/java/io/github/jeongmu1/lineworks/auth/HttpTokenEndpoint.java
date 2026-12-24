@@ -1,5 +1,6 @@
 package io.github.jeongmu1.lineworks.auth;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -7,6 +8,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.DateTimeException;
@@ -20,7 +22,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
@@ -32,6 +36,12 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(10);
 
     private static final System.Logger LOGGER = System.getLogger(HttpTokenEndpoint.class.getName());
+
+    /**
+     * The largest response body read, in bytes. A token response is under 1 KiB; the limit keeps a misdirected
+     * {@code tokenUri} or a misbehaving proxy from filling the heap.
+     */
+    static final int MAX_RESPONSE_BYTES = 64 * 1024;
 
     /** Form fields that carry a credential or a token and must never appear in an exception. */
     private static final List<String> SECRET_FIELDS = List.of("client_secret", "assertion", "refresh_token");
@@ -175,7 +185,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
                 .build();
         // HttpRequest.timeout() stops at the response headers; the deadline on get() also covers the body.
         CompletableFuture<HttpResponse<String>> future =
-                httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+                httpClient.sendAsync(request, info -> new LimitedBodySubscriber());
         try {
             return future.get(requestTimeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
@@ -302,6 +312,54 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     /** A 2xx response that cannot be turned into a token. The body is never included because it may hold tokens. */
     private static LineWorksAuthException malformed(HttpResponse<String> response, String reason) {
         return LineWorksAuthException.malformedResponse(response.statusCode(), reason);
+    }
+
+    /**
+     * Collects the body as UTF-8, the encoding JSON requires, and fails with an {@link IOException} once it grows
+     * past {@link #MAX_RESPONSE_BYTES}. It completes inside the response future, so the deadline on get() still covers
+     * the whole body.
+     */
+    private static final class LimitedBodySubscriber implements HttpResponse.BodySubscriber<String> {
+        private final CompletableFuture<String> result = new CompletableFuture<>();
+        private final ByteArrayOutputStream body = new ByteArrayOutputStream();
+        private Flow.Subscription subscription;
+
+        @Override
+        public CompletionStage<String> getBody() {
+            return result;
+        }
+
+        @Override
+        public void onSubscribe(Flow.Subscription subscription) {
+            this.subscription = subscription;
+            subscription.request(Long.MAX_VALUE);
+        }
+
+        @Override
+        public void onNext(List<ByteBuffer> buffers) {
+            if (result.isDone()) return;
+            for (ByteBuffer buffer : buffers) {
+                if (buffer.remaining() > MAX_RESPONSE_BYTES - body.size()) {
+                    subscription.cancel();
+                    result.completeExceptionally(
+                            new IOException("Token response body exceeds " + MAX_RESPONSE_BYTES + " bytes"));
+                    return;
+                }
+                byte[] bytes = new byte[buffer.remaining()];
+                buffer.get(bytes);
+                body.write(bytes, 0, bytes.length);
+            }
+        }
+
+        @Override
+        public void onError(Throwable throwable) {
+            result.completeExceptionally(throwable);
+        }
+
+        @Override
+        public void onComplete() {
+            result.complete(body.toString(StandardCharsets.UTF_8));
+        }
     }
 
     private static String encode(Map<String, String> form) {

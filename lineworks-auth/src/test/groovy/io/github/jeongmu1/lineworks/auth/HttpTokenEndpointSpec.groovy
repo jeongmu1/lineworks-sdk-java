@@ -479,6 +479,33 @@ class HttpTokenEndpointSpec extends Specification {
         e.cause instanceof IOException
     }
 
+    def "rejects a response body larger than the limit"() {
+        given:
+        respond(200, "x" * (HttpTokenEndpoint.MAX_RESPONSE_BYTES + 1))
+
+        when:
+        endpoint().refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 0
+        e.message == "Token request could not be sent"
+        e.cause instanceof IOException
+        e.cause.message == "Token response body exceeds 65536 bytes"
+    }
+
+    def "accepts a response body of exactly the limit"() {
+        given: "a valid token response padded with whitespace to the limit"
+        def padding = " " * (HttpTokenEndpoint.MAX_RESPONSE_BYTES - OK_BODY.length())
+        respond(200, "{" + padding + OK_BODY.substring(1))
+
+        when:
+        def issued = endpoint().refresh("rt", SCOPES)
+
+        then:
+        issued.token().accessToken() == "jp1-access"
+    }
+
     def "wraps a runtime failure from the client"() {
         given: "a client whose exchange fails with a runtime exception, as a throwing cookie handler would"
         def failure = new IllegalStateException("cookie handler failed")
