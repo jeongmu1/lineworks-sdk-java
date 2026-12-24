@@ -12,6 +12,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -677,6 +678,21 @@ class HttpTokenEndpointSpec extends Specification {
 
         when:
         create(httpClient: new FailingHttpClient(failure, true)).refresh("rt", SCOPES)
+
+        then:
+        def e = thrown(LineWorksAuthException)
+        e.status == 0
+        e.error == null
+        e.message == "Token request failed"
+        e.cause.is(failure)
+    }
+
+    def "wraps a cancelled future from the client"() {
+        given: "a client that hands back a cancelled future, whose get() throws the cancellation unwrapped"
+        def failure = new CancellationException("exchange cancelled")
+
+        when:
+        create(httpClient: new FailingHttpClient(failure)).refresh("rt", SCOPES)
 
         then:
         def e = thrown(LineWorksAuthException)

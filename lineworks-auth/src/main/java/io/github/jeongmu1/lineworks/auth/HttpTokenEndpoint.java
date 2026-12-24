@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
@@ -241,6 +242,9 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             throw new LineWorksAuthException("Token request was interrupted", e);
         } catch (ExecutionException e) {
             throw toSendException(e.getCause());
+        } catch (CancellationException e) {
+            // A supplied client may hand back a cancelled future; get() throws that directly, not wrapped.
+            throw toSendException(e);
         }
     }
 
