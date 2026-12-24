@@ -46,6 +46,7 @@ class JsonSpec extends Specification {
         '\\f'      | '\f'    | "form feed"
         '\\u00e9'  | 'é'     | "unicode lowercase hex"
         '\\uAC00'  | '가'     | "unicode uppercase hex"
+        '\\u004F'  | 'O'     | "unicode ascii letter"
     }
 
     def "reads number #text as #type.simpleName"(String text, Object value, Class<?> type) {
@@ -61,6 +62,8 @@ class JsonSpec extends Specification {
         "3600"                 | 3600L                                  | Long
         "-1"                   | -1L                                    | Long
         "0"                    | 0L                                     | Long
+        "-0"                   | 0L                                     | Long
+        "0.5"                  | new BigDecimal("0.5")                  | BigDecimal
         "1.5"                  | new BigDecimal("1.5")                  | BigDecimal
         "1e3"                  | new BigDecimal("1e3")                  | BigDecimal
         "99999999999999999999" | new BigDecimal("99999999999999999999") | BigDecimal
@@ -119,9 +122,14 @@ class JsonSpec extends Specification {
         '{"a":"x'              | "an unterminated string"
         '{"a":"\\x"}'          | "an invalid escape"
         '{"a":"\\u12G4"}'      | "an invalid unicode escape"
+        '{"a":"\\u004\uFF26"}' | "a fullwidth hex digit in a unicode escape"
+        '{"a":"\\u\u0660\u0660\u0664F"}' | "an Arabic-Indic digit in a unicode escape"
         '{"a":"x\ny"}'         | "a raw control character"
         '{"a":-}'              | "a lone minus"
         '{"a":1.}'             | "a fraction without digits"
+        '{"a":01}'             | "a leading zero"
+        '{"a":-01}'            | "a negative leading zero"
+        '{"a":00}'             | "a double zero"
         '{"a":tru}'            | "a misspelled literal"
         '{a:1}'                | "an unquoted key"
     }

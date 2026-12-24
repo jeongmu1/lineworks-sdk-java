@@ -177,7 +177,7 @@ final class Json {
     private char readUnicodeEscape() {
         int value = 0;
         for (int i = 0; i < 4; i++) {
-            int digit = Character.digit(next(), 16);
+            int digit = hexValue(next());
             if (digit < 0) {
                 pos--;
                 throw error("invalid unicode escape");
@@ -193,7 +193,7 @@ final class Json {
         if (peek() == '-') {
             pos++;
         }
-        readDigits();
+        readIntegerPart();
         if (pos < input.length() && input.charAt(pos) == '.') {
             integral = false;
             pos++;
@@ -216,6 +216,15 @@ final class Json {
             }
         }
         return new BigDecimal(text);
+    }
+
+    // RFC 8259 allows no leading zeros: the integer part is a single 0 or starts with 1-9.
+    private void readIntegerPart() {
+        if (pos < input.length() && input.charAt(pos) == '0') {
+            pos++;
+            return;
+        }
+        readDigits();
     }
 
     private void readDigits() {
@@ -259,6 +268,14 @@ final class Json {
 
     private static boolean isDigit(char c) {
         return c >= '0' && c <= '9';
+    }
+
+    // ASCII only: Character.digit also accepts digits from other scripts, such as fullwidth letters.
+    private static int hexValue(char c) {
+        if (isDigit(c)) return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
     }
 
     private IllegalArgumentException error(String reason) {
