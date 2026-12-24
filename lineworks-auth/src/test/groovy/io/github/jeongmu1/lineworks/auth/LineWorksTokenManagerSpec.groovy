@@ -445,6 +445,29 @@ class LineWorksTokenManagerSpec extends Specification {
         warnings.size() == 1
     }
 
+    def "renews instead of failing when the margins are too long to add to the clock"() {
+        given: "margins the builder accepts, but which no Instant can be moved by"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint      : endpoint,
+                              clock         : clock,
+                              margin        : Duration.ofSeconds(Long.MAX_VALUE),
+                              safetyMargin  : Duration.ofSeconds(Long.MAX_VALUE - 1)])
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the next call compares the cached token with both margins"
+        def token = manager.getToken()
+
+        then: "the token is inside both, so it is renewed"
+        1 * endpoint.refresh("rt-1", _) >> issued("at-2", "rt-2", NOW + Duration.ofHours(1))
+        token.accessToken() == "at-2"
+    }
+
     def "refreshes with the kept refresh token after the current token is invalidated"() {
         given:
         def clock = new MutableClock(NOW)

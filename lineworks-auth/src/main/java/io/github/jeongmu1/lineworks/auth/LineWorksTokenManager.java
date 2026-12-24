@@ -173,15 +173,20 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     }
 
     private boolean isFresh(TokenState s) {
-        return s != null
-                && !s.invalidated()
-                && !s.issued().token().isExpired(clock.instant().plus(margin));
+        return hasMoreThan(s, margin);
     }
 
     private boolean isUsable(TokenState s) {
+        return hasMoreThan(s, safetyMargin);
+    }
+
+    // Compares the remaining lifetime instead of adding the margin to the clock, which overflows for huge margins.
+    private boolean hasMoreThan(TokenState s, Duration lead) {
         return s != null
                 && !s.invalidated()
-                && !s.issued().token().isExpired(clock.instant().plus(safetyMargin));
+                && Duration.between(clock.instant(), s.issued().token().expiresAt())
+                                .compareTo(lead)
+                        > 0;
     }
 
     // Called only while holding the lock.
