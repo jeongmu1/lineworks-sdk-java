@@ -106,6 +106,34 @@ class LineWorksTokenManagerSpec extends Specification {
         token == issued.token()
     }
 
+    def "returns the cached token while it is outside the margin (#description)"(Duration elapsed, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "time passes but the token stays outside the margin"
+        clock.instant = NOW + elapsed
+        def token = manager.getToken()
+
+        then:
+        0 * endpoint._
+        token == first.token()
+
+        where:
+        elapsed                                          | description
+        Duration.ZERO                                    | "right away"
+        Duration.ofMinutes(10)                           | "10 minutes later"
+        Duration.ofMinutes(55).minusSeconds(1)           | "1 second before the margin"
+    }
+
     def "next refresh uses #expected when the refresh response #description"(
             String returned, String expected, String description) {
         given:
