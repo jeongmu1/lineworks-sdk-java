@@ -63,8 +63,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     // written only under lock.
     private Instant failedAt;
 
-    // The latest renewal failure; written only under lock. Each failure is a new exception, so a different reference
-    // after waiting for the lock means a renewal failed meanwhile. Volatile because getToken() reads it before waiting.
+    // The failure of the latest renewal, or null once a renewal succeeds; written only under lock. Each failure is a
+    // new exception, so a different non-null reference after waiting for the lock means a renewal failed meanwhile
+    // and none succeeded since. Volatile because getToken() reads it before waiting.
     @SuppressWarnings("java:S3077")
     private volatile RuntimeException lastFailure;
 
@@ -142,7 +143,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         // Share the failure instead of sending the same request again: during an outage, each waiting caller
         // would otherwise retry in turn, and the last one would wait for all of them.
         RuntimeException failure = lastFailure;
-        if (failure != failureSeen) throw shared(failure);
+        if (failure != null && failure != failureSeen) throw shared(failure);
         // After a failed renewal, keep the usable cached token instead of hitting the endpoint on every call.
         if (failedAt != null && isUsable(latest) && isWithinRetryInterval()) {
             return latest.issued().token();
@@ -177,6 +178,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     private AccessToken storeRenewed(final IssuedToken renewed) {
         warnIfMarginTooLong(renewed.token());
         failedAt = null;
+        lastFailure = null;
         state = new TokenState(renewed, false);
         return renewed.token();
     }

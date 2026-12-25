@@ -5,19 +5,19 @@ import com.sun.net.httpserver.HttpServer
 import spock.lang.Specification
 import spock.util.time.MutableClock
 
-import java.net.InetSocketAddress
-import java.net.ProxySelector
 import java.net.http.HttpClient
 import java.nio.charset.StandardCharsets
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
@@ -261,9 +261,9 @@ class LineWorksTokenManagerSpec extends Specification {
         e.message == "scopes must not contain control characters: \"$shown\""
 
         where:
-        scope          | shown               | description
-        "bot\u0000"    | "bot\\u0000"       | "NUL"
-        "user\u007Fx"  | "user\\u007Fx"     | "DEL"
+        scope            | shown             | description
+        "bot\u0000"      | "bot\\u0000"      | "NUL"
+        "user\u007Fx"    | "user\\u007Fx"    | "DEL"
         "\u0085bot.read" | "\\u0085bot.read" | "C1 control"
     }
 
@@ -279,12 +279,12 @@ class LineWorksTokenManagerSpec extends Specification {
         1 * endpoint.issue(_, sent) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
 
         where:
-        scopes                                  | sent
-        ["bot user"] as Set                     | ["bot", "user"] as Set
-        ["bot\n", "bot"] as Set                 | ["bot"] as Set
-        ["bot\u3000user\u00A0bot.read"] as Set  | ["bot", "user", "bot.read"] as Set
-        ["", "bot"] as Set                      | ["bot"] as Set
-        [" bot.read ", "\uFEFFbot"] as Set      | ["bot", "bot.read"] as Set
+        scopes                                 | sent
+        ["bot user"] as Set                    | ["bot", "user"] as Set
+        ["bot\n", "bot"] as Set                | ["bot"] as Set
+        ["bot\u3000user\u00A0bot.read"] as Set | ["bot", "user", "bot.read"] as Set
+        ["", "bot"] as Set                     | ["bot"] as Set
+        [" bot.read ", "\uFEFFbot"] as Set     | ["bot", "bot.read"] as Set
     }
 
     def "rejects safetyMargin not less than margin (#description)"(Duration margin, Duration safetyMargin, String description) {
@@ -502,9 +502,9 @@ class LineWorksTokenManagerSpec extends Specification {
         e.suppressed.toList() == [refreshFailure]
 
         where:
-        perRequest              | description
-        Duration.ofSeconds(10)  | "ends inside the safety margin"
-        Duration.ofSeconds(20)  | "ends past expiry"
+        perRequest             | description
+        Duration.ofSeconds(10) | "ends inside the safety margin"
+        Duration.ofSeconds(20) | "ends past expiry"
     }
 
     def "warns with both causes and without the margin warning when it returns the cached token"() {
@@ -561,10 +561,10 @@ class LineWorksTokenManagerSpec extends Specification {
         given: "margins the builder accepts, but which no Instant can be moved by"
         def clock = new MutableClock(NOW)
         def endpoint = Mock(TokenEndpoint)
-        def manager = create([endpoint      : endpoint,
-                              clock         : clock,
-                              margin        : Duration.ofSeconds(Long.MAX_VALUE),
-                              safetyMargin  : Duration.ofSeconds(Long.MAX_VALUE - 1)])
+        def manager = create([endpoint    : endpoint,
+                              clock       : clock,
+                              margin      : Duration.ofSeconds(Long.MAX_VALUE),
+                              safetyMargin: Duration.ofSeconds(Long.MAX_VALUE - 1)])
 
         when: "the first call issues a token"
         manager.getToken()
@@ -999,6 +999,68 @@ class LineWorksTokenManagerSpec extends Specification {
         8       | _
     }
 
+    def "does not throw an earlier failure to a waiting caller after a later renewal succeeded (#description)"(
+            boolean seenFailure, Duration margin, Closure trigger, String description) {
+        given: "issue responses in order; a later failure only when the caller has not seen the last one"
+        def clock = new GateClock(new MutableClock(NOW))
+        def earlier = new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+        def later = new LineWorksAuthException(503, "temporarily_unavailable", "try again later")
+        def renewed = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+        def waiterToken = issued("at-3", "rt-3", NOW + Duration.ofHours(3))
+        def issues = [issued("at-1", null, NOW + Duration.ofHours(1)), earlier] + (seenFailure ? [] : [later]) + [renewed]
+        def refreshes = []
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    def next = issues.remove(0)
+                    if (next instanceof RuntimeException) throw next
+                    next
+                },
+                refresh: { String refreshToken, Set<String> requested ->
+                    refreshes << refreshToken
+                    waiterToken
+                }
+        ] as TokenEndpoint
+        def manager = create([endpoint: endpoint, clock: clock, margin: margin])
+        clock.lock = manager.@lock
+        def pool = Executors.newSingleThreadExecutor()
+
+        when: "a token without a refresh token expires and its reissue fails"
+        manager.getToken()
+        clock.delegate.instant = NOW + Duration.ofHours(1)
+        assert failureOf { manager.getToken() }.is(earlier)
+
+        and: "a caller reads the last failure and stops right before it waits for the lock"
+        def waiter = pool.submit({
+            clock.gated = Thread.currentThread()
+            manager.getToken()
+        } as Callable)
+        assert clock.parked.await(5, TimeUnit.SECONDS)
+
+        and: "meanwhile another renewal fails (unless the caller has seen the last failure) and the next one succeeds"
+        if (!seenFailure) assert failureOf { manager.getToken() }.is(later)
+        assert manager.getToken() == renewed.token()
+
+        and: "the new token stops being fresh, then the caller goes on"
+        trigger(manager, clock.delegate, renewed.token())
+        clock.resume.countDown()
+        def token = waiter.get(5, TimeUnit.SECONDS)
+
+        then: "it renews with the new refresh token instead of throwing a failure from before that success"
+        token == waiterToken.token()
+        refreshes == ["rt-2"]
+
+        cleanup:
+        clock.resume.countDown()
+        pool.shutdownNow()
+
+        where:
+        description                                | seenFailure | margin                | trigger
+        "invalidated"                              | false       | Duration.ofMinutes(5) | { m, c, t -> m.invalidate(t) }
+        "past the margin"                          | false       | Duration.ofMinutes(5) | { m, c, t -> c.instant = NOW + Duration.ofMinutes(116) }
+        "margin longer than a lifetime"            | false       | Duration.ofHours(2)   | { m, c, t -> }
+        "invalidated, caller had seen the failure" | true        | Duration.ofMinutes(5) | { m, c, t -> m.invalidate(t) }
+    }
+
     def "shares a failed first issue that is not a LineWorksAuthException as it is among #threads callers"(
             int threads) {
         given: "a programming error, such as a signing failure, rather than a token request failure"
@@ -1320,6 +1382,56 @@ class LineWorksTokenManagerSpec extends Specification {
             if (threads.every { it.state in [Thread.State.WAITING, Thread.State.TIMED_WAITING, Thread.State.BLOCKED] }) return
             Thread.sleep(10)
         }
+    }
+
+    /**
+     * A clock that stops the {@code gated} thread once, inside the manager's {@code isUsable} check made before it
+     * takes the lock: the point after {@code getToken()} has read the last failure and before it waits for the lock.
+     */
+    static class GateClock extends Clock {
+        final MutableClock delegate
+        final CountDownLatch parked = new CountDownLatch(1)
+        final CountDownLatch resume = new CountDownLatch(1)
+        volatile Thread gated
+        volatile ReentrantLock lock
+
+        GateClock(MutableClock delegate) {
+            this.delegate = delegate
+        }
+
+        @Override
+        Instant instant() {
+            if (Thread.currentThread().is(gated) && parked.count > 0 && !lock.heldByCurrentThread && inIsUsable()) {
+                parked.countDown()
+                assert resume.await(5, TimeUnit.SECONDS)
+            }
+            delegate.instant()
+        }
+
+        private static boolean inIsUsable() {
+            Thread.currentThread().stackTrace.any {
+                it.className == LineWorksTokenManager.name && it.methodName == "isUsable"
+            }
+        }
+
+        @Override
+        ZoneId getZone() {
+            delegate.zone
+        }
+
+        @Override
+        Clock withZone(ZoneId zone) {
+            throw new UnsupportedOperationException()
+        }
+    }
+
+    static Throwable failureOf(Closure call) {
+        try {
+            call()
+        } catch (Throwable e) {
+            return e
+        }
+        throw new AssertionError("expected a failure")
     }
 
     static boolean isJwt(String value) {
