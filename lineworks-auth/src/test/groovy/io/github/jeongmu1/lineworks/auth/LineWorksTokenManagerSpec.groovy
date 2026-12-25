@@ -1138,6 +1138,46 @@ class LineWorksTokenManagerSpec extends Specification {
         renewed == second.token()
     }
 
+    def "retries right away when the clock moved back after a failed renewal (#description)"(
+            Duration back, int refreshes, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+        def failed = NOW + Duration.ofMinutes(59)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, both the refresh and the reissue fail"
+        clock.instant = failed
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
+        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+
+        when: "the wall clock moves back, for example after an NTP correction"
+        clock.instant = failed - back
+        def token = manager.getToken()
+
+        then: "a negative elapsed time ends the retry interval instead of extending it"
+        refreshes * endpoint.refresh("rt-1", _) >> second
+        0 * endpoint.issue(_, _)
+        token == (refreshes == 1 ? second : first).token()
+
+        where:
+        back                   | refreshes | description
+        Duration.ofSeconds(1)  | 1         | "1 second back"
+        Duration.ofSeconds(30) | 1         | "30 seconds back"
+        Duration.ZERO          | 0         | "not moved: still within the interval"
+    }
+
     def "keeps the cached token after a failed renewal with the longest retry interval"() {
         given:
         def clock = new MutableClock(NOW)

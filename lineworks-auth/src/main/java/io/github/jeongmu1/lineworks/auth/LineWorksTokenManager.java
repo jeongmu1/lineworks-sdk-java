@@ -243,8 +243,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     }
 
     // Compares the elapsed time instead of adding the interval to the clock, which overflows for huge intervals.
+    // A negative elapsed time means the wall clock moved back; it ends the interval instead of extending it.
     private boolean isWithinRetryInterval() {
-        return Duration.between(failedAt, clock.instant()).compareTo(retryInterval) < 0;
+        Duration elapsed = Duration.between(failedAt, clock.instant());
+        return !elapsed.isNegative() && elapsed.compareTo(retryInterval) < 0;
     }
 
     private boolean isUsable(TokenState s) {
