@@ -87,18 +87,17 @@ jobs:
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
         env:
           SONAR_TOKEN: ${{ steps.sonar-auth.outputs.sonar-token }}
-        # Set here rather than in a properties file, which a PR could change.
+        # Set here rather than in a properties file, which a PR could change. The scanner finds sources and tests
+        # itself and detects each Gradle module; the report paths are resolved against each module's directory.
         with:
           args: >
             -Dsonar.host.url=https://sonarcloud.io
             -Dsonar.organization=jeongmu1
             -Dsonar.projectKey=jeongmu1_lineworks-sdk-java
-            -Dsonar.sources=lineworks-auth/src/main/java
-            -Dsonar.tests=lineworks-auth/src/test/groovy
             -Dsonar.java.source=17
-            -Dsonar.java.binaries=lineworks-auth/build/classes/java/main
-            -Dsonar.junit.reportPaths=lineworks-auth/build/test-results/test
-            -Dsonar.coverage.jacoco.xmlReportPaths=lineworks-auth/build/reports/jacoco/test/jacocoTestReport.xml
+            -Dsonar.java.binaries=build/classes/java/main
+            -Dsonar.junit.reportPaths=build/test-results/test
+            -Dsonar.coverage.jacoco.xmlReportPaths=build/reports/jacoco/test/jacocoTestReport.xml
 
   dependency-submission:
     runs-on: ubuntu-latest
