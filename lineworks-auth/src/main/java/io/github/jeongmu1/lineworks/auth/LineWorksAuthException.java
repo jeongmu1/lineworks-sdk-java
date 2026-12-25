@@ -8,11 +8,21 @@ package io.github.jeongmu1.lineworks.auth;
  * {@code TOO_MANY_REQUESTS}) when the body has no OAuth error. For a failure without a response (for example a network
  * error), the status is {@code 0}, the error is {@code null} and the cause is set.
  *
+ * <p>{@link LineWorksTokenManager} also throws one without sending a request while it delays renewal after the API
+ * rejected tokens several times in a row: the status is {@code 0}, the error is {@link #INVALIDATE_BACKOFF} and there
+ * is no cause. Tell it apart from a failed request by {@link #getError()}, not by the status.
+ *
  * <p>The secrets sent in the failed request (the Client Secret, the JWT assertion and the refresh token) are masked
  * in the message. Other text from the server's error response, such as {@code error_description} or
  * {@code description}, is included as the server sent it.
  */
 public class LineWorksAuthException extends RuntimeException {
+
+    /**
+     * The error of an exception thrown while renewal is delayed after the API rejected tokens several times in a row
+     * (see {@link LineWorksTokenManager#invalidate(AccessToken)}). No request was sent.
+     */
+    public static final String INVALIDATE_BACKOFF = "invalidate_backoff";
 
     /** HTTP status of the error response, or {@code 0} if no response was received. */
     private final int status;

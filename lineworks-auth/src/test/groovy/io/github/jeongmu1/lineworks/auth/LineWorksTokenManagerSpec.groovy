@@ -2025,6 +2025,244 @@ class LineWorksTokenManagerSpec extends Specification {
         again == third.token()
     }
 
+    // Invalidate backoff: invalidate() calls in a row delay the renewal, so an API that keeps rejecting tokens does
+    // not get a token request per call
+
+    def "bounds token requests when the API rejects every token and the caller invalidates each one"() {
+        given: "an endpoint that always renews, and an API that rejects every token"
+        def clock = new MutableClock(NOW)
+        def requests = new AtomicInteger()
+        def manager = create([endpoint: renewingEndpoint(clock, requests), clock: clock])
+
+        when: "for 10 minutes, a call every 100 ms that invalidates the token it gets"
+        def delayed = 0
+        for (int i = 0; i < 6000; i++) {
+            clock.instant = NOW + Duration.ofMillis(100L * i)
+            try {
+                manager.invalidate(manager.getToken())
+            } catch (LineWorksAuthException e) {
+                assert e.error == "invalidate_backoff"
+                delayed++
+            }
+        }
+
+        then: "from the second invalidation the delay doubles from retryInterval up to 1 minute: 16 requests"
+        requests.get() == 16
+        delayed == 6000 - 16
+    }
+
+    def "throws invalidate_backoff, never the rejected token, during the delay after a second invalidation in a row"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(1))
+        def third = issued("at-3", "rt-3", NOW + Duration.ofHours(2))
+
+        when: "the API rejects the first token: the next call renews right away"
+        manager.getToken()
+        manager.invalidate(first.token())
+        def renewed = manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+        1 * endpoint.refresh("rt-1", _) >> second
+        renewed == second.token()
+
+        when: "the API rejects the new token too, and the caller asks again half a second later"
+        manager.invalidate(second.token())
+        clock.instant = NOW + Duration.ofMillis(500)
+        def e = failureOf { manager.getToken() } as LineWorksAuthException
+
+        then: "no request, and an exception that tells the delay apart from a failed request"
+        0 * endpoint._
+        e.status == 0
+        e.error == LineWorksAuthException.INVALIDATE_BACKOFF
+        e.error == "invalidate_backoff"
+        e.cause == null
+        e.message == "The API rejected the access token 2 times in a row; next renewal in PT0.5S"
+
+        when: "the delay has passed"
+        clock.instant = NOW + Duration.ofSeconds(1)
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-2", _) >> third
+        token == third.token()
+    }
+
+    def "counts invalidations in a row only while each token is rejected within a minute (#description)"(
+            Duration ticks, Duration wall, int renewals, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        def requests = new AtomicInteger()
+        def manager = create([endpoint: renewingEndpoint(clock, requests),
+                              clock   : clock,
+                              ticker  : { nanos.get() } as LongSupplier])
+
+        when: "two invalidations in a row, then a third token that lives #description before the API rejects it"
+        manager.invalidate(manager.getToken())
+        manager.invalidate(manager.getToken())
+        nanos.set(Duration.ofSeconds(1).toNanos())
+        clock.instant = NOW + Duration.ofSeconds(1)
+        def third = manager.getToken()
+        nanos.set((Duration.ofSeconds(1) + ticks).toNanos())
+        clock.instant = NOW + Duration.ofSeconds(1) + wall
+        manager.invalidate(third)
+        def result = failureOrToken { manager.getToken() }
+
+        then: "a token that lived a minute starts the count over, so the next call renews right away"
+        requests.get() == 3 + renewals
+        renewals == 1 ? result instanceof AccessToken : (result as LineWorksAuthException).error == "invalidate_backoff"
+
+        where:
+        description                                              | ticks                       | wall                        | renewals
+        "a minute"                                               | Duration.ofMinutes(1)       | Duration.ofMinutes(1)       | 1
+        "a minute by the wall clock while the ticker slept"      | Duration.ofSeconds(1)       | Duration.ofMinutes(2)       | 1
+        "a minute by the ticker while the wall clock moved back" | Duration.ofMinutes(1)       | Duration.ofMinutes(-10)     | 1
+        "just under a minute"                                    | Duration.ofMillis(59_999)   | Duration.ofMillis(59_999)   | 0
+    }
+
+    def "starts the count over once a token is renewed at its margin instead of invalidated"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def requests = new AtomicInteger()
+        def manager = create([endpoint: renewingEndpoint(clock, requests), clock: clock])
+
+        when: "three invalidations in a row, the last renewal at 3 s"
+        manager.invalidate(manager.getToken())
+        manager.invalidate(manager.getToken())
+        clock.instant = NOW + Duration.ofSeconds(1)
+        manager.invalidate(manager.getToken())
+        clock.instant = NOW + Duration.ofSeconds(3)
+        manager.getToken()
+
+        and: "that token lives to its margin and is refreshed, and the API rejects the new one 30 seconds later"
+        clock.instant = NOW + Duration.ofMinutes(55).plusSeconds(3)
+        def refreshed = manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(55).plusSeconds(33)
+        manager.invalidate(refreshed)
+        def token = manager.getToken()
+
+        then: "the first invalidation of a new streak renews at once"
+        requests.get() == 6
+        token != refreshed
+    }
+
+    def "warns once, after releasing the lock, on the third invalidation in a row"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def manager = create([endpoint: renewingEndpoint(clock, new AtomicInteger()), clock: clock])
+        def handler = new CallingHandler(manager)
+        JUL_LOGGER.addHandler(handler)
+
+        when: "two invalidations in a row"
+        manager.invalidate(manager.getToken())
+        manager.invalidate(manager.getToken())
+
+        then:
+        warnings.empty
+
+        when: "the third and the fourth, each after its delay"
+        clock.instant = NOW + Duration.ofSeconds(1)
+        manager.invalidate(manager.getToken())
+        clock.instant = NOW + Duration.ofSeconds(3)
+        manager.invalidate(manager.getToken())
+
+        then: "one warning that points at a shared refresh token; a handler that asks for a token gets the delay"
+        warnings.collect { new SimpleFormatter().formatMessage(it) } == [
+                "The API rejected the access token 3 times in a row; renewals are now delayed. If this keeps"
+                        + " happening, check that no other instance or server uses the same refresh token"]
+        handler.lockHeld == [false]
+        (handler.results[0] as LineWorksAuthException).error == "invalidate_backoff"
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+    }
+
+    def "throws the failure, without an early request, while the failure delay outlasts the invalidate delay"() {
+        given: "a 100-second token, renewed with 50 seconds left"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofSeconds(100))
+        def third = issued("at-3", "rt-3", NOW + Duration.ofHours(1))
+
+        when: "the API rejects the first token, and the next call renews it"
+        manager.getToken()
+        manager.invalidate(first.token())
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+        1 * endpoint.refresh("rt-1", _) >> second
+
+        when: "inside the margin, refreshes fail and keep the token: no request until 57 s"
+        [50, 51, 53].each {
+            clock.instant = NOW + Duration.ofSeconds(it)
+            manager.getToken()
+        }
+
+        then:
+        3 * endpoint.refresh("rt-2", _) >> { throw unavailable() }
+
+        when: "the API rejects it at 54 s, a second invalidation in a row: that delay ends at 55 s"
+        clock.instant = NOW + Duration.ofSeconds(54)
+        manager.invalidate(second.token())
+        clock.instant = NOW + Duration.ofMillis(54_500)
+        def during = failureOf { manager.getToken() } as LineWorksAuthException
+        clock.instant = NOW + Duration.ofMillis(55_500)
+        def after = failureOf { manager.getToken() } as LineWorksAuthException
+
+        then: "both calls get the failure that ends later, and the token invalidated twice gets no early request"
+        0 * endpoint._
+        during.message.startsWith("Token renewal failed recently; next attempt in PT2.5S: ")
+        after.message.startsWith("Token renewal failed recently; next attempt in PT1.5S: ")
+
+        when: "the failure delay has passed"
+        clock.instant = NOW + Duration.ofSeconds(57)
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-2", _) >> third
+        token == third.token()
+    }
+
+    def "throws invalidate_backoff while the invalidate delay outlasts the failure delay"() {
+        given: "a 100-second token, renewed with 50 seconds left"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofSeconds(100))
+
+        when: "the API rejects the first token, the next call renews it, and at 50 s its refresh fails"
+        manager.getToken()
+        manager.invalidate(first.token())
+        manager.getToken()
+        clock.instant = NOW + Duration.ofSeconds(50)
+        manager.getToken()
+
+        then: "no request until 51 s"
+        1 * endpoint.issue(_, _) >> first
+        1 * endpoint.refresh("rt-1", _) >> second
+        1 * endpoint.refresh("rt-2", _) >> { throw unavailable() }
+
+        when: "the API rejects it at 50.5 s, a second invalidation in a row: no request until 51.5 s"
+        clock.instant = NOW + Duration.ofMillis(50_500)
+        manager.invalidate(second.token())
+        clock.instant = NOW + Duration.ofMillis(50_700)
+        def e = failureOf { manager.getToken() } as LineWorksAuthException
+
+        then:
+        0 * endpoint._
+        e.error == "invalidate_backoff"
+        e.message == "The API rejected the access token 2 times in a row; next renewal in PT0.8S"
+    }
+
     def "does not wait for the retry interval after an interrupted refresh"() {
         given:
         def clock = new MutableClock(NOW)
@@ -2992,6 +3230,16 @@ class LineWorksTokenManagerSpec extends Specification {
     static String minutes(Clock clock) {
         def elapsed = Duration.between(NOW, clock.instant())
         String.format("%d:%02d", elapsed.toMinutes(), elapsed.toSecondsPart())
+    }
+
+    /** An endpoint that issues and refreshes every time, each token new and valid for an hour. */
+    static TokenEndpoint renewingEndpoint(Clock clock, AtomicInteger requests) {
+        Closure next = {
+            def n = requests.incrementAndGet()
+            issued("at-$n", "rt-$n", clock.instant() + Duration.ofHours(1))
+        }
+        [issue  : { String assertion, Set<String> requested -> next() },
+         refresh: { String refreshToken, Set<String> requested -> next() }] as TokenEndpoint
     }
 
     static boolean isJwt(String value) {

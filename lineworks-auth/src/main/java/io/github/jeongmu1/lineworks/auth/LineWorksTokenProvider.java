@@ -21,9 +21,10 @@ public interface LineWorksTokenProvider {
     /**
      * Reports that the API rejected a token, typically with HTTP 401.
      *
-     * <p>Pass the exact token that was sent. If it is still the current token, it is not returned again and the next
-     * {@link #getToken()} call obtains a new one. If the token was already replaced, for example because another
-     * caller renewed it in the meantime, the call has no effect.
+     * <p>Pass the exact token that was sent. If it is still the current token, it is not returned again: the next
+     * {@link #getToken()} call obtains a new one, or throws if the implementation delays renewal, as
+     * {@link LineWorksTokenManager} does after tokens are rejected several times in a row. If the token was already
+     * replaced, for example because another caller renewed it in the meantime, the call has no effect.
      *
      * @param rejectedToken the token the API rejected
      */

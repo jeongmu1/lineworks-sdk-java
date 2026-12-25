@@ -40,6 +40,13 @@ import java.util.function.LongSupplier;
  * not get a failure while the endpoint may have recovered. Each token gets one such request; if it fails, the delay
  * ends as it would have.
  *
+ * <p>{@link #invalidate(AccessToken)} calls in a row also delay renewal, so an API that keeps rejecting tokens does not
+ * get a token request for each one. The first invalidation lets the next call renew at once; from the second in a row,
+ * renewal waits from the {@code invalidate()} call for the retry interval, doubled with each one, up to the cap for
+ * transient failures. During that delay, {@link #getToken()} throws a {@link LineWorksAuthException} whose error is
+ * {@link LineWorksAuthException#INVALIDATE_BACKOFF}; the rejected token is never returned. A token that is not
+ * invalidated for 1 minute starts the count over. The third invalidation in a row logs a warning.
+ *
  * <p>Only one renewal runs at a time. While it runs, other callers get the cached token if it is outside the safety
  * margin, and wait for the renewal otherwise. Callers that waited get its outcome: if it failed, they get a
  * {@link LineWorksAuthException} with the same status and error, caused by that failure, without sending another
@@ -71,6 +78,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     static final Duration DEFAULT_MAX_RETRY_INTERVAL = Duration.ofMinutes(5);
     // The longest delay after a failure a retry may fix, unless the retry interval is longer.
     static final Duration TRANSIENT_RETRY_CAP = Duration.ofMinutes(1);
+    // How long a token must go without invalidate() for the invalidations in a row to count from zero again.
+    static final Duration INVALIDATE_RESET = Duration.ofMinutes(1);
 
     private static final System.Logger LOGGER = System.getLogger(LineWorksTokenManager.class.getName());
 
@@ -96,6 +105,11 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     // Whether the running renewal was sent during the delay as the cached token's early attempt. Used only under lock.
     private boolean earlyAttempt;
+
+    // The invalidate() calls in a row, and the delay after the latest one, or null for the first in a row. A renewal
+    // that succeeds does not reset them: it is what the next 401 follows. Read and written only under lock.
+    private int invalidations;
+    private Backoff invalidateBackoff;
 
     // The failure of the latest renewal, whether it threw or kept the cached token, or null once a renewal succeeds;
     // written only under lock. Each failure is a new exception, so a different non-null reference after waiting for
@@ -260,10 +274,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         // callers there, so try once in case the endpoint has recovered.
         boolean usable = isUsable(latest);
         Duration untilNext = untilNextAttempt();
-        if (untilNext != null) {
-            if (usable) return latest.issued().token();
-            if (latest == null || latest.earlyAttemptUsed()) throw recent(failure, untilNext);
-        }
+        if (untilNext != null && usable) return latest.issued().token();
+        throwIfDelayed(latest, failure, untilNext);
 
         IssuedToken previous = latest == null ? null : latest.issued();
         // Read both clocks before the request: the endpoint counts expiresAt from the request start, so a wall clock
@@ -343,9 +355,40 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     // Called only while holding the lock. The time left until a renewal may be tried, or null if it may be tried now.
     private Duration untilNextAttempt() {
-        if (backoff == null) return null;
-        Duration left = backoff.remaining(ticker.getAsLong(), clock.instant());
+        return timeLeft(backoff);
+    }
+
+    private Duration timeLeft(final Backoff delay) {
+        if (delay == null) return null;
+        Duration left = delay.remaining(ticker.getAsLong(), clock.instant());
         return left.compareTo(Duration.ZERO) > 0 ? left : null;
+    }
+
+    /**
+     * Throws if no request may be sent now: during the delay after a failure, unless the cached token may use its
+     * early attempt, and during the delay after invalidate() calls in a row. When both apply, the exception is for
+     * the one that ends later. Called only while holding the lock.
+     *
+     * @param untilNext the time left in the delay after a failure, or {@code null} if there is none
+     */
+    private void throwIfDelayed(final TokenState latest, final RuntimeException failure, final Duration untilNext) {
+        Duration failureWait = untilNext == null || mayUseEarlyAttempt(latest) ? null : untilNext;
+        Duration invalidateWait = latest != null && latest.invalidated() ? timeLeft(invalidateBackoff) : null;
+        if (invalidateWait != null && (failureWait == null || invalidateWait.compareTo(failureWait) >= 0)) {
+            throw new LineWorksAuthException(
+                    0,
+                    LineWorksAuthException.INVALIDATE_BACKOFF,
+                    "The API rejected the access token " + invalidations + " times in a row; next renewal in "
+                            + invalidateWait,
+                    null);
+        }
+        if (failureWait != null) throw recent(failure, failureWait);
+    }
+
+    // Only the first invalidation in a row may use the early attempt: for later ones it would skip the invalidate
+    // delay every time. Called only while holding the lock.
+    private boolean mayUseEarlyAttempt(final TokenState latest) {
+        return latest != null && !latest.earlyAttemptUsed() && (!latest.invalidated() || invalidations == 1);
     }
 
     // Called only while holding the lock.
@@ -355,12 +398,27 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         warnIfMarginTooLong(lifetime);
         backoff = null;
         lastFailure = null;
+        // A token replaced without invalidate() lived to its margin: the invalidations in a row end there.
+        TokenState replaced = state;
+        if (replaced == null || !replaced.invalidated()) {
+            invalidations = 0;
+            invalidateBackoff = null;
+        }
         state = new TokenState(renewed, false, requestTicker, lifetime, false);
         return renewed.token();
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>From the second call in a row, the next renewal waits for a delay that starts at the retry interval and
+     * doubles with each call, up to the cap for transient failures; until then {@link #getToken()} throws a
+     * {@link LineWorksAuthException} whose error is {@link LineWorksAuthException#INVALIDATE_BACKOFF}. Calls are in a
+     * row unless the rejected token went 1 minute without being invalidated.
+     */
     @Override
     public void invalidate(AccessToken rejectedToken) {
+        List<Runnable> logs;
         lock.lock();
         try {
             TokenState current = state;
@@ -369,10 +427,36 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
                     || current.invalidated()
                     || !current.issued().token().equals(rejectedToken)) return;
 
+            countInvalidation(current);
             // Drop only the access token; the refresh token stays valid and is used for the next renewal.
             state = current.asInvalidated();
+            logs = takePendingLogs();
         } finally {
             lock.unlock();
+        }
+        // Logged outside the lock, like the messages of a renewal; a handler may call getToken().
+        logs.forEach(LineWorksTokenManager::runIgnoringFailure);
+    }
+
+    // Called only while holding the lock.
+    private void countInvalidation(final TokenState current) {
+        long tickerNow = ticker.getAsLong();
+        Instant wallNow = clock.instant();
+        if (current.hasLived(INVALIDATE_RESET, tickerNow, wallNow)) {
+            invalidations = 0;
+            invalidateBackoff = null;
+        }
+        if (invalidations < Integer.MAX_VALUE) invalidations++;
+        if (invalidations >= 2) {
+            Duration previous = invalidateBackoff == null ? null : invalidateBackoff.delay();
+            invalidateBackoff = new Backoff(nextDelay(previous, retryInterval, transientRetryCap), tickerNow, wallNow);
+        }
+        if (invalidations == 3) {
+            pendingLogs.add(() -> LOGGER.log(
+                    Level.WARNING,
+                    "The API rejected the access token {0} times in a row; renewals are now delayed. If this keeps"
+                            + " happening, check that no other instance or server uses the same refresh token",
+                    3));
         }
     }
 
@@ -589,6 +673,17 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             Duration byTicker = lifetime.minus(Duration.ofNanos(tickerNow - requestedAt));
             Duration byWall = Duration.between(wallNow, issued.token().expiresAt());
             return byTicker.compareTo(byWall) <= 0 ? byTicker : byWall;
+        }
+
+        /**
+         * Whether the token has existed for {@code span} since its request started, by either count, as for a
+         * backoff delay. A negative ticker count, possible only with a ticker taken from a clock that moved back,
+         * counts as long enough.
+         */
+        boolean hasLived(final Duration span, final long tickerNow, final Instant wallNow) {
+            Duration byTicker = Duration.ofNanos(tickerNow - requestedAt);
+            Duration byWall = Duration.between(issued.token().expiresAt().minus(lifetime), wallNow);
+            return byTicker.isNegative() || byTicker.compareTo(span) >= 0 || byWall.compareTo(span) >= 0;
         }
 
         TokenState asInvalidated() {
