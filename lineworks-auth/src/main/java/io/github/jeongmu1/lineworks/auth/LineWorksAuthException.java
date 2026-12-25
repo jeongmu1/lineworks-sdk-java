@@ -4,19 +4,20 @@ package io.github.jeongmu1.lineworks.auth;
  * Thrown when a LINE WORKS token request fails.
  *
  * <p>For an error response from the token endpoint, {@link #getStatus()} holds the HTTP status and {@link #getError()}
- * the OAuth {@code error} code. For a failure without a response (for example a network error), the status is
- * {@code 0}, the error is {@code null} and the cause is set.
+ * the error code: the OAuth {@code error}, or the {@code code} of a LINE WORKS API error body (such as
+ * {@code TOO_MANY_REQUESTS}) when the body has no OAuth error. For a failure without a response (for example a network
+ * error), the status is {@code 0}, the error is {@code null} and the cause is set.
  *
  * <p>The secrets sent in the failed request (the Client Secret, the JWT assertion and the refresh token) are masked
- * in the message. Other text from the server's error response, such as {@code error_description}, is included as
- * the server sent it.
+ * in the message. Other text from the server's error response, such as {@code error_description} or
+ * {@code description}, is included as the server sent it.
  */
 public class LineWorksAuthException extends RuntimeException {
 
     /** HTTP status of the error response, or {@code 0} if no response was received. */
     private final int status;
 
-    /** OAuth {@code error} code of the error response, or {@code null}. */
+    /** Error code of the error response (OAuth {@code error} or API {@code code}), or {@code null}. */
     private final String error;
 
     /**
@@ -70,7 +71,8 @@ public class LineWorksAuthException extends RuntimeException {
     }
 
     /**
-     * Returns the OAuth {@code error} code of the error response.
+     * Returns the error code of the error response: the OAuth {@code error}, or the API {@code code} when the body has
+     * no OAuth error.
      *
      * @return the error code, or {@code null} if absent or no response was received
      */
