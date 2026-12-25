@@ -25,16 +25,23 @@ import java.util.function.LongSupplier;
  *   <li>with a new JWT if the refresh fails for any reason other than an interrupt of the calling thread, or if
  *       there is no refresh token;
  *   <li>if that fails too, the cached token is still returned while it is outside the
- *       {@linkplain Builder#safetyMargin(Duration) safety margin}; otherwise the failure is thrown. While the
- *       cached token is returned this way, renewal is tried again at most once per
- *       {@linkplain Builder#retryInterval(Duration) retry interval}.
+ *       {@linkplain Builder#safetyMargin(Duration) safety margin}; otherwise the failure is thrown.
  * </ol>
+ *
+ * <p>After a failed renewal, no token request is sent until a delay has passed. Until then, calls get the cached
+ * token while it is outside the safety margin, and otherwise a {@link LineWorksAuthException} with the same status and
+ * error, caused by that failure. The delay starts at the {@linkplain Builder#retryInterval(Duration) retry interval}
+ * and doubles with each consecutive failure. When the JWT request is rejected with a 4xx status other than 408 and
+ * 429, which a retry does not fix (a wrong client secret, for example), it grows up to the
+ * {@linkplain Builder#maxRetryInterval(Duration) maximum retry interval}; after any other failure, up to 1 minute, or
+ * the retry interval if that is longer, but never above the maximum. A successful renewal resets it, and an interrupted
+ * one neither starts nor lengthens it.
  *
  * <p>Only one renewal runs at a time. While it runs, other callers get the cached token if it is outside the safety
  * margin, and wait for the renewal otherwise. Callers that waited get its outcome: if it failed, they get a
  * {@link LineWorksAuthException} with the same status and error, caused by that failure, without sending another
- * request, and the next call tries again. A renewal that ends because its thread was interrupted is not shared: the
- * callers waiting for it renew on their own.
+ * request. A renewal that ends because its thread was interrupted is not shared: the callers waiting for it renew on
+ * their own.
  *
  * <p>Messages about a renewal are logged through {@link System.Logger} after it ends and the lock is released, so a
  * log handler may call {@link #getToken()}, for example to send a warning through a bot. A runtime exception from a
@@ -57,7 +64,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     static final Duration DEFAULT_MARGIN = Duration.ofMinutes(5);
     static final Duration DEFAULT_SAFETY_MARGIN = Duration.ofSeconds(30);
-    static final Duration DEFAULT_RETRY_INTERVAL = Duration.ofSeconds(10);
+    static final Duration DEFAULT_RETRY_INTERVAL = Duration.ofSeconds(1);
+    static final Duration DEFAULT_MAX_RETRY_INTERVAL = Duration.ofMinutes(5);
+    // The longest delay after a failure a retry may fix, unless the retry interval is longer.
+    static final Duration TRANSIENT_RETRY_CAP = Duration.ofMinutes(1);
 
     private static final System.Logger LOGGER = System.getLogger(LineWorksTokenManager.class.getName());
 
@@ -78,13 +88,13 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     // until the stack overflows.
     private final ThreadLocal<Logging> logging = new ThreadLocal<>();
 
-    // The ticker value when every renewal last failed and the cached token was kept; null if renewal may be tried
-    // now. Read and written only under lock.
-    private Long failedAt;
+    // The delay after the latest failed renewal, or null once a renewal succeeds. Read and written only under lock.
+    private Backoff backoff;
 
-    // The failure of the latest renewal, or null once a renewal succeeds; written only under lock. Each failure is a
-    // new exception, so a different non-null reference after waiting for the lock means a renewal failed meanwhile
-    // and none succeeded since. Volatile because getToken() reads it before waiting.
+    // The failure of the latest renewal, whether it threw or kept the cached token, or null once a renewal succeeds;
+    // written only under lock. Each failure is a new exception, so a different non-null reference after waiting for
+    // the lock means a renewal failed meanwhile and none succeeded since. Volatile because getToken() reads it before
+    // waiting.
     @SuppressWarnings("java:S3077")
     private volatile RuntimeException lastFailure;
 
@@ -94,10 +104,13 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     private final Duration margin;
     private final Duration safetyMargin;
     private final Duration retryInterval;
+    private final Duration maxRetryInterval;
+    private final Duration transientRetryCap;
     private final Clock clock;
     // Monotonic nanoseconds, such as System.nanoTime(). A token's remaining time is the shorter of the two counts,
     // by this ticker and by the wall clock against expiresAt: a wall clock moved back cannot stretch a token past its
-    // lifetime, and a ticker that stopped while the machine slept cannot either. The retry interval uses the ticker.
+    // lifetime, and a ticker that stopped while the machine slept cannot either. A backoff delay ends once either count
+    // has passed it.
     private final LongSupplier ticker;
 
     // Takes the builder instead of one parameter per setting; the values are checked here, not in the builder.
@@ -110,9 +123,13 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         Checks.requirePositive(builder.margin, "margin");
         Checks.requirePositive(builder.safetyMargin, "safetyMargin");
         Checks.requirePositive(builder.retryInterval, "retryInterval");
+        Checks.requirePositive(builder.maxRetryInterval, "maxRetryInterval");
         Set<String> normalizedScopes = Checks.normalizeScopes(builder.scopes);
         if (builder.margin.compareTo(builder.safetyMargin) <= 0) {
             throw new IllegalArgumentException("margin must be greater than safetyMargin");
+        }
+        if (builder.retryInterval.compareTo(builder.maxRetryInterval) > 0) {
+            throw new IllegalArgumentException("retryInterval must not be greater than maxRetryInterval");
         }
 
         this.jwtSigner = jwtSigner;
@@ -121,6 +138,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         this.margin = builder.margin;
         this.safetyMargin = builder.safetyMargin;
         this.retryInterval = builder.retryInterval;
+        this.maxRetryInterval = builder.maxRetryInterval;
+        this.transientRetryCap = min(max(TRANSIENT_RETRY_CAP, retryInterval), maxRetryInterval);
         this.clock = builder.clock;
         this.ticker = ticker;
     }
@@ -225,10 +244,16 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         // Share the failure instead of sending the same request again: during an outage, each waiting caller
         // would otherwise retry in turn, and the last one would wait for all of them.
         RuntimeException failure = lastFailure;
-        if (failure != null && failure != failureSeen) throw shared(failure);
-        // After a failed renewal, keep the usable cached token instead of hitting the endpoint on every call.
-        if (failedAt != null && isUsable(latest) && isWithinRetryInterval()) {
-            return latest.issued().token();
+        if (failure != null && failure != failureSeen) {
+            // The renewal this call overlapped with may have kept the cached token; a usable one beats its failure.
+            if (isUsable(latest)) return latest.issued().token();
+            throw shared(failure);
+        }
+        // After a failed renewal, send no request until the delay has passed, with or without a usable token.
+        Duration untilNext = untilNextAttempt();
+        if (untilNext != null) {
+            if (isUsable(latest)) return latest.issued().token();
+            throw recent(failure, untilNext);
         }
 
         IssuedToken previous = latest == null ? null : latest.issued();
@@ -238,7 +263,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         Instant requestWall = clock.instant();
         IssuedToken renewed = renewOrRecordFailure(previous);
         // renew() hands back the cached token when every renewal failed; nothing new to store or check.
-        if (renewed == previous) return keepAfterFailure(previous);
+        if (renewed == previous) return previous.token();
         return storeRenewed(renewed, requestTicker, requestWall);
     }
 
@@ -253,11 +278,38 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         }
     }
 
-    // Called only while holding the lock, after every renewal failed and renew() kept the cached token.
-    private AccessToken keepAfterFailure(final IssuedToken previous) {
+    /**
+     * Records a failed renewal for the callers that come after it and starts the next delay. Called only while
+     * holding the lock, whether the failure is thrown or the cached token is kept.
+     *
+     * @param permanent whether a retry cannot fix the failure, which lets the delay grow up to maxRetryInterval
+     */
+    private void recordFailure(final LineWorksAuthException failure, final boolean permanent) {
         // An interrupt says nothing about the endpoint, so it does not delay the next caller.
-        if (!Thread.currentThread().isInterrupted()) failedAt = ticker.getAsLong();
-        return previous.token();
+        if (Thread.currentThread().isInterrupted()) return;
+        lastFailure = failure;
+        Duration cap = permanent ? maxRetryInterval : transientRetryCap;
+        Duration previous = backoff == null ? null : backoff.delay();
+        backoff = new Backoff(nextDelay(previous, retryInterval, cap), ticker.getAsLong(), clock.instant());
+    }
+
+    /**
+     * The delay after {@code previous}: {@code first} to start with, then twice the previous one, but never more than
+     * {@code cap}. Doubling stops at the cap, so it cannot overflow.
+     *
+     * @param previous the delay after the last failure, or {@code null} if this is the first one
+     */
+    static Duration nextDelay(final Duration previous, final Duration first, final Duration cap) {
+        if (previous == null) return min(first, cap);
+        if (previous.compareTo(cap.dividedBy(2)) >= 0) return cap;
+        return previous.multipliedBy(2);
+    }
+
+    // Called only while holding the lock. The time left until a renewal may be tried, or null if it may be tried now.
+    private Duration untilNextAttempt() {
+        if (backoff == null) return null;
+        Duration left = backoff.remaining(ticker.getAsLong(), clock.instant());
+        return left.compareTo(Duration.ZERO) > 0 ? left : null;
     }
 
     // Called only while holding the lock.
@@ -265,7 +317,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         // The time spent on the request counts as already elapsed, which errs toward renewing early.
         Duration lifetime = Duration.between(requestWall, renewed.token().expiresAt());
         warnIfMarginTooLong(lifetime);
-        failedAt = null;
+        backoff = null;
         lastFailure = null;
         state = new TokenState(renewed, false, requestTicker, lifetime);
         return renewed.token();
@@ -301,16 +353,21 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
                 auth);
     }
 
-    private boolean isFresh(TokenState s) {
-        return hasMoreThan(s, margin);
+    /**
+     * Wraps the failure of an earlier renewal for a caller that comes during the delay after it, like
+     * {@link #shared(RuntimeException)}, but saying when the next request may be sent.
+     */
+    private static RuntimeException recent(final RuntimeException failure, final Duration untilNext) {
+        if (!(failure instanceof LineWorksAuthException auth)) return failure;
+        return new LineWorksAuthException(
+                auth.getStatus(),
+                auth.getError(),
+                "Token renewal failed recently; next attempt in " + untilNext + ": " + auth.getMessage(),
+                auth);
     }
 
-    // Compares the elapsed time instead of adding the interval to a point in time, which overflows for huge
-    // intervals. A negative elapsed time, possible only with a ticker taken from a clock that moved back, ends the
-    // interval instead of extending it.
-    private boolean isWithinRetryInterval() {
-        Duration elapsed = Duration.ofNanos(ticker.getAsLong() - failedAt);
-        return !elapsed.isNegative() && elapsed.compareTo(retryInterval) < 0;
+    private boolean isFresh(TokenState s) {
+        return hasMoreThan(s, margin);
     }
 
     private boolean isUsable(TokenState s) {
@@ -343,7 +400,12 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     // Called only while holding the lock. Does not store the result; the caller does.
     private IssuedToken renew(final IssuedToken previous) {
         if (previous == null) {
-            return issue();
+            try {
+                return issue();
+            } catch (LineWorksAuthException issuingException) {
+                recordFailure(issuingException, isPermanentIssueFailure(issuingException));
+                throw issuingException;
+            }
         }
         if (previous.refreshToken() == null) {
             return reissueOrKeep(previous, null);
@@ -360,12 +422,12 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         } catch (LineWorksAuthException refreshingException) {
             // The interrupt would abandon a JWT request right after sending it; do not send one.
             if (Thread.currentThread().isInterrupted()) {
-                return keepOrThrow(previous, refreshingException, "Token refresh was interrupted");
+                return keepOrThrow(previous, refreshingException, false, "Token refresh was interrupted");
             }
             // A JWT request goes to the same endpoint, so it would fail the same way on a transient error and only
             // add load while the endpoint is rate limiting or down.
             if (!isRefreshTokenProblem(refreshingException)) {
-                return keepOrThrow(previous, refreshingException, "Token refresh failed");
+                return keepOrThrow(previous, refreshingException, false, "Token refresh failed");
             }
             // Drop the rejected refresh token, so a later attempt does not send it again when this reissue fails.
             // The lock is held, so no other write can come between this read and the write.
@@ -384,8 +446,20 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      * statuses and failures without a response (status 0) are transient.
      */
     static boolean isRefreshTokenProblem(final LineWorksAuthException failure) {
+        return failure.getStatus() / 100 == 2 || isClientError(failure);
+    }
+
+    /**
+     * Whether a failed JWT request cannot succeed on retry: any 4xx except 408 and 429. The endpoint reports every
+     * JWT problem and a wrong client secret as {@code 400 invalid_request}. A malformed 2xx, such as a body cut off
+     * mid-response, is a network problem a retry can fix.
+     */
+    static boolean isPermanentIssueFailure(final LineWorksAuthException failure) {
+        return isClientError(failure);
+    }
+
+    private static boolean isClientError(final LineWorksAuthException failure) {
         int status = failure.getStatus();
-        if (status / 100 == 2) return true;
         return status / 100 == 4 && status != 408 && status != 429;
     }
 
@@ -401,17 +475,22 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             if (refreshingException != null) issuingException.addSuppressed(refreshingException);
             String failed =
                     refreshingException != null ? "Token refresh and reissue both failed" : "Token reissue failed";
-            return keepOrThrow(previous, issuingException, failed);
+            return keepOrThrow(previous, issuingException, isPermanentIssueFailure(issuingException), failed);
         }
     }
 
     /**
-     * Returns {@code previous} while it is usable after a failed renewal, and throws {@code failure} otherwise.
+     * Records a failed renewal, then returns {@code previous} while it is usable and throws {@code failure} otherwise.
      *
+     * @param permanent whether a retry cannot fix the failure
      * @param what what failed, for the warning logged when {@code previous} is returned
      */
     private IssuedToken keepOrThrow(
-            final IssuedToken previous, final LineWorksAuthException failure, final String what) {
+            final IssuedToken previous,
+            final LineWorksAuthException failure,
+            final boolean permanent,
+            final String what) {
+        recordFailure(failure, permanent);
         // Recheck against the current time: the failed requests may have used up the safety margin.
         // The lock is held, so state still holds the access token passed in as previous (perhaps without its
         // refresh token).
@@ -480,6 +559,36 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         }
     }
 
+    /**
+     * The delay after a failed renewal.
+     *
+     * @param delay how long to wait before the next request
+     * @param failedAt the ticker value when the renewal failed
+     * @param failedAtWall the wall clock time when the renewal failed
+     */
+    private record Backoff(Duration delay, long failedAt, Instant failedAtWall) {
+
+        /**
+         * The time left: the delay minus the longer of the two elapsed counts, so a ticker that stopped while the
+         * machine slept does not hold the delay in place. A wall clock moved back counts as no time passed; a negative
+         * ticker count, possible only with a ticker taken from a clock that moved back, ends the delay.
+         */
+        Duration remaining(final long tickerNow, final Instant wallNow) {
+            Duration byTicker = Duration.ofNanos(tickerNow - failedAt);
+            if (byTicker.isNegative()) return Duration.ZERO;
+            Duration byWall = Duration.between(failedAtWall, wallNow);
+            return delay.minus(max(byTicker, byWall));
+        }
+    }
+
+    private static Duration min(final Duration a, final Duration b) {
+        return a.compareTo(b) <= 0 ? a : b;
+    }
+
+    private static Duration max(final Duration a, final Duration b) {
+        return a.compareTo(b) >= 0 ? a : b;
+    }
+
     /** Builder for {@link LineWorksTokenManager}. */
     public static final class Builder {
 
@@ -489,6 +598,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         private Duration margin = DEFAULT_MARGIN;
         private Duration safetyMargin = DEFAULT_SAFETY_MARGIN;
         private Duration retryInterval = DEFAULT_RETRY_INTERVAL;
+        private Duration maxRetryInterval = DEFAULT_MAX_RETRY_INTERVAL;
         private URI tokenUri = HttpTokenEndpoint.DEFAULT_URI;
         private Duration connectTimeout = HttpTokenEndpoint.DEFAULT_CONNECT_TIMEOUT;
         // Track explicit calls: null is a value to reject in build(), not "unset".
@@ -529,17 +639,35 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         }
 
         /**
-         * Sets how long to wait before trying a renewal again after every renewal failed while the cached token was
-         * still usable. Defaults to 10 seconds.
+         * Sets how long to wait after a failed renewal before sending the next token request. Defaults to 1 second.
          *
-         * <p>Until then, calls return the cached token without a request, so an outage does not send token requests
-         * on every call. Once the cached token is within the safety margin, renewal is tried on the next call.
+         * <p>Each consecutive failure doubles the delay: up to {@link #maxRetryInterval(Duration)} when the JWT
+         * request is rejected with a 4xx status other than 408 and 429, and up to 1 minute, or this interval if it is
+         * longer, after any other failure. Until the delay has passed, calls get the cached token while it is outside
+         * the safety margin, and the failure otherwise, without a request, so an outage or a wrong setting does not
+         * send token requests on every call.
          *
-         * @param retryInterval the retry interval; must be positive
+         * @param retryInterval the first delay; must be positive and not greater than the maximum retry interval
          * @return this builder
          */
         public Builder retryInterval(final Duration retryInterval) {
             this.retryInterval = retryInterval;
+            return this;
+        }
+
+        /**
+         * Sets the longest delay between token requests while renewals keep failing. Defaults to 5 minutes.
+         *
+         * <p>The delay grows up to this value when the JWT request keeps being rejected with a 4xx status other than
+         * 408 and 429, which a retry does not fix, for example after a wrong client secret. After other failures it
+         * grows up to 1 minute, or the {@linkplain #retryInterval(Duration) retry interval} if that is longer, but
+         * never above this value.
+         *
+         * @param maxRetryInterval the longest delay; must be positive and not less than the retry interval
+         * @return this builder
+         */
+        public Builder maxRetryInterval(final Duration maxRetryInterval) {
+            this.maxRetryInterval = maxRetryInterval;
             return this;
         }
 
@@ -635,7 +763,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * @return a new token manager
          * @throws NullPointerException if a required value or a scope is {@code null}
          * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} has no scope
-         *     or a scope with a control character, a margin or the retry interval is not positive, a timeout is not
+         *     or a scope with a control character, a margin or a retry interval is not positive, {@code retryInterval}
+         *     is greater than {@code maxRetryInterval}, a timeout is not
          *     positive or is longer than 10 minutes, {@code margin} is not greater than {@code safetyMargin}, {@code tokenUri} is not an absolute
          *     https URI or an http URI to a loopback host or has a port outside 1-65535, or {@code httpClient} follows redirects or has a connect
          *     timeout longer than 10 minutes
