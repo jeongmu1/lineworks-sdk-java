@@ -340,8 +340,20 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         } catch (IllegalArgumentException e) {
             json = Map.of();
         }
-        String error = json.get("error") instanceof String value ? value : null;
-        String description = json.get("error_description") instanceof String value ? value : null;
+        // OAuth errors use error/error_description; the LINE WORKS API gateway (e.g. its 429) uses code/description.
+        // A body is read in one format only, so an OAuth error never takes the gateway's description.
+        String error;
+        String description;
+        if (json.get("error") instanceof String value) {
+            error = value;
+            description = json.get("error_description") instanceof String text ? text : null;
+        } else if (json.get("code") instanceof String value) {
+            error = value;
+            description = json.get("description") instanceof String text ? text : null;
+        } else {
+            error = null;
+            description = json.get("error_description") instanceof String text ? text : null;
+        }
         List<String> secrets = secretsOf(form);
         return new LineWorksAuthException(response.statusCode(), mask(error, secrets), mask(description, secrets));
     }
