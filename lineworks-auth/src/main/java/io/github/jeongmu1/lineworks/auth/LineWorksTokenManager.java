@@ -232,10 +232,14 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         }
 
         IssuedToken previous = latest == null ? null : latest.issued();
+        // Read both clocks before the request: the endpoint counts expiresAt from the request start, so a wall clock
+        // that moves back while the request runs cannot lengthen the stored lifetime.
+        long requestTicker = ticker.getAsLong();
+        Instant requestWall = clock.instant();
         IssuedToken renewed = renewOrRecordFailure(previous);
         // renew() hands back the cached token when every renewal failed; nothing new to store or check.
         if (renewed == previous) return keepAfterFailure(previous);
-        return storeRenewed(renewed);
+        return storeRenewed(renewed, requestTicker, requestWall);
     }
 
     // Called only while holding the lock. Records the failure for the callers waiting for this renewal.
@@ -257,14 +261,13 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     }
 
     // Called only while holding the lock.
-    private AccessToken storeRenewed(final IssuedToken renewed) {
-        // Read the clock once, as close to the response as possible: from here on only the ticker counts.
-        long receivedAt = ticker.getAsLong();
-        Duration lifetime = Duration.between(clock.instant(), renewed.token().expiresAt());
+    private AccessToken storeRenewed(final IssuedToken renewed, final long requestTicker, final Instant requestWall) {
+        // The time spent on the request counts as already elapsed, which errs toward renewing early.
+        Duration lifetime = Duration.between(requestWall, renewed.token().expiresAt());
         warnIfMarginTooLong(lifetime);
         failedAt = null;
         lastFailure = null;
-        state = new TokenState(renewed, false, receivedAt, lifetime);
+        state = new TokenState(renewed, false, requestTicker, lifetime);
         return renewed.token();
     }
 
@@ -428,26 +431,26 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      *
      * @param issued the last issued token; its refresh token stays usable after invalidation
      * @param invalidated whether {@link #invalidate(AccessToken)} rejected the access token
-     * @param receivedAt the ticker value when the token was stored
-     * @param lifetime the time the token had left then, by its {@code expiresAt}
+     * @param requestedAt the ticker value when the request for the token started
+     * @param lifetime the time from the start of that request to {@code expiresAt}
      */
     /** The outcome of the getToken() call whose messages this thread is logging. */
     private record Logging(RuntimeException thrown) {}
 
-    private record TokenState(IssuedToken issued, boolean invalidated, long receivedAt, Duration lifetime) {
+    private record TokenState(IssuedToken issued, boolean invalidated, long requestedAt, Duration lifetime) {
 
         /**
-         * The time left: the shorter of the lifetime minus the ticks since {@code receivedAt}, and the time from
+         * The time left: the shorter of the lifetime minus the ticks since {@code requestedAt}, and the time from
          * {@code wallNow} to {@code expiresAt}. Trusting the shorter one errs only toward renewing early.
          */
         Duration remaining(final long tickerNow, final Instant wallNow) {
-            Duration byTicker = lifetime.minus(Duration.ofNanos(tickerNow - receivedAt));
+            Duration byTicker = lifetime.minus(Duration.ofNanos(tickerNow - requestedAt));
             Duration byWall = Duration.between(wallNow, issued.token().expiresAt());
             return byTicker.compareTo(byWall) <= 0 ? byTicker : byWall;
         }
 
         TokenState asInvalidated() {
-            return new TokenState(issued, true, receivedAt, lifetime);
+            return new TokenState(issued, true, requestedAt, lifetime);
         }
     }
 

@@ -1300,6 +1300,34 @@ class LineWorksTokenManagerSpec extends Specification {
         false  | "every renewal fails"
     }
 
+    def "counts the token lifetime from the request, even when the wall clock moves back during it"() {
+        given: "an endpoint whose request sees the wall clock move back an hour, as a slow NTP step could"
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        TokenEndpoint endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+
+        when: "the first call issues a token whose expiry counts from the request start"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> {
+            clock.instant = NOW - Duration.ofHours(1)
+            first
+        }
+
+        when: "56 real minutes later, inside the margin"
+        nanos.set(Duration.ofMinutes(56).toNanos())
+        clock.instant = NOW - Duration.ofMinutes(4)
+        def token = manager.getToken()
+
+        then: "the token is renewed, as its lifetime was one hour, not two"
+        1 * endpoint.refresh("rt-1", _) >> second
+        token == second.token()
+    }
+
     def "measures the retry interval by elapsed time when the wall clock moves back"() {
         given:
         def clock = new MutableClock(NOW)
