@@ -7,10 +7,11 @@ on:
 permissions:
   contents: read
 
-# One release at a time; never cancel an upload halfway.
+# One release at a time; never cancel an upload halfway. queue: max keeps every waiting tag instead of only the latest.
 concurrency:
   group: release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   publish:
