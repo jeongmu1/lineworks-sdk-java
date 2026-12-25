@@ -448,6 +448,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         return issued;
     }
 
+    /** The outcome of the getToken() call whose messages this thread is logging. */
+    private record Logging(RuntimeException thrown) {}
+
     /**
      * The cached token, whether its access token was rejected by the API, and how long it had left when stored.
      *
@@ -456,9 +459,6 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      * @param requestedAt the ticker value when the request for the token started
      * @param lifetime the time from the start of that request to {@code expiresAt}
      */
-    /** The outcome of the getToken() call whose messages this thread is logging. */
-    private record Logging(RuntimeException thrown) {}
-
     private record TokenState(IssuedToken issued, boolean invalidated, long requestedAt, Duration lifetime) {
 
         /**
