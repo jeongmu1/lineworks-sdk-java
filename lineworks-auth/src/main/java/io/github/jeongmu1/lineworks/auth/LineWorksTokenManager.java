@@ -875,7 +875,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * seconds.
          *
          * <p>When no usable token is cached, other callers of {@link LineWorksTokenManager#getToken()} wait for the
-         * renewing request, so a long timeout also delays them.
+         * renewing request, so a long timeout also delays them. A renewal sends a second request, with a new JWT, only
+         * when the endpoint rejects the refresh token; a refresh that times out is not followed by one, so a hanging
+         * endpoint holds callers for one timeout, not two.
          *
          * @param requestTimeout the request timeout; must be positive and at most 10 minutes
          * @return this builder
