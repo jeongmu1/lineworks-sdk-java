@@ -1688,6 +1688,64 @@ class LineWorksTokenManagerSpec extends Specification {
         warnings.isEmpty()
     }
 
+    def "returns the renewed token and logs the rest when a log handler throws"() {
+        given: "a renewal that logs two warnings, and a handler that throws on the first"
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK, margin: Duration.ofHours(2),
+                              scopes  : ["bot", "user.read"] as Set])
+        def renewed = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def published = []
+        def handler = new ThrowingHandler(published)
+        JUL_LOGGER.addHandler(handler)
+
+        when:
+        def token = manager.getToken()
+
+        then: "the handler's failure does not replace the token, and the second warning is still logged"
+        1 * endpoint.issue(_, _) >> renewed
+        token == renewed.token()
+        published.size() == 2
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+    }
+
+    def "throws the renewal failure with the log handler's exception suppressed when the handler throws"() {
+        given: "a refresh that fails and logs at DEBUG, then a reissue that fails too"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshFailure = new LineWorksAuthException(401, "unauthorized_client", "bad refresh token")
+        def issueFailure = new LineWorksAuthException(400, "invalid_request", "client_id or client_secret is not valid.")
+        def published = []
+        def handler = new ThrowingHandler(published)
+        def level = JUL_LOGGER.level
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "at the safety margin, every renewal fails while the handler throws"
+        JUL_LOGGER.level = Level.FINE
+        JUL_LOGGER.addHandler(handler)
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        manager.getToken()
+
+        then: "the caller gets the renewal failure, with the handler's exception kept as suppressed"
+        1 * endpoint.refresh("rt-1", _) >> { throw refreshFailure }
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        def e = thrown(LineWorksAuthException)
+        e.is(issueFailure)
+        published.size() == 1
+        e.suppressed.any { it instanceof IllegalStateException && it.message == "handler failed" }
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+        JUL_LOGGER.level = level
+    }
+
     def "does not renew again when getToken() is called on the renewing thread (#description)"(
             boolean cached, Closure check, String description) {
         given: "an endpoint that calls getToken() from inside its request, as a synchronous log handler might"
@@ -1739,6 +1797,27 @@ class LineWorksTokenManagerSpec extends Specification {
                     && result.message == "getToken() was called on the thread that is renewing the token, for example" +
                     " from a log handler, and there is no usable cached token"
         }
+    }
+
+    /** A log handler that records each record and throws on the first one, like a broken bot forwarder. */
+    static class ThrowingHandler extends Handler {
+        final List<LogRecord> published
+
+        ThrowingHandler(List<LogRecord> published) {
+            this.published = published
+        }
+
+        @Override
+        void publish(LogRecord record) {
+            published << record
+            if (published.size() == 1) throw new IllegalStateException("handler failed")
+        }
+
+        @Override
+        void flush() {}
+
+        @Override
+        void close() {}
     }
 
     /** A log handler that calls getToken() on each WARNING, like one that forwards warnings to a bot. */

@@ -37,9 +37,11 @@ import java.util.function.LongSupplier;
  * callers waiting for it renew on their own.
  *
  * <p>Messages about a renewal are logged through {@link System.Logger} after it ends and the lock is released, so a
- * log handler may call {@link #getToken()}, for example to send a warning through a bot. A {@code getToken()} call
- * made on the renewing thread while the renewal still runs does not renew again: it gets the cached token if it is
- * outside the safety margin, and an {@link IllegalStateException} otherwise.
+ * log handler may call {@link #getToken()}, for example to send a warning through a bot. An exception from a log
+ * handler does not change the result: it is added as suppressed to the exception {@code getToken()} throws, or
+ * dropped when the call succeeds. A {@code getToken()} call made on the renewing thread while the renewal still runs
+ * does not renew again: it gets the cached token if it is outside the safety margin, and an
+ * {@link IllegalStateException} otherwise.
  *
  * <p>Create one instance per app and share it. Do not share its refresh token with other instances or servers: with
  * Refresh Token Rotation off, each refresh revokes the access token previously refreshed from the same refresh token.
@@ -144,12 +146,31 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         } else {
             lock.lock();
         }
+        RuntimeException thrown = null;
         try {
             return renewLocked(failureSeen);
+        } catch (RuntimeException e) {
+            thrown = e;
+            throw e;
         } finally {
             List<Runnable> logs = takePendingLogs();
             lock.unlock();
-            logs.forEach(Runnable::run);
+            log(logs, thrown);
+        }
+    }
+
+    /**
+     * Runs the collected log calls. A failing log handler must not change what {@code getToken()} returns or throws,
+     * nor stop the remaining messages: its exception is added as suppressed to {@code thrown}, or dropped when the
+     * call succeeds, as a {@link java.util.logging.ErrorManager} would.
+     */
+    private static void log(final List<Runnable> logs, final RuntimeException thrown) {
+        for (Runnable log : logs) {
+            try {
+                log.run();
+            } catch (RuntimeException e) {
+                if (thrown != null && thrown != e) thrown.addSuppressed(e);
+            }
         }
     }
 
