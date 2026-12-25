@@ -129,42 +129,56 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             lock.lock();
         }
         try {
-            TokenState latest = state;
-            if (isFresh(latest)) return latest.issued().token();
-            // Share the failure instead of sending the same request again: during an outage, each waiting caller
-            // would otherwise retry in turn, and the last one would wait for all of them.
-            RuntimeException failure = lastFailure;
-            if (failure != failureSeen) throw shared(failure);
-            // After a failed renewal, keep the usable cached token instead of hitting the endpoint on every call.
-            if (failedAt != null && isUsable(latest) && isWithinRetryInterval()) {
-                return latest.issued().token();
-            }
-
-            IssuedToken previous = latest == null ? null : latest.issued();
-            IssuedToken renewed;
-            try {
-                renewed = renew(previous);
-            } catch (RuntimeException e) {
-                // An interrupt stops only this caller; callers waiting for it renew on their own.
-                if (!Thread.currentThread().isInterrupted()) lastFailure = e;
-                throw e;
-            }
-            // renew() hands back the cached token when every renewal failed; nothing new to store or check.
-            if (renewed == previous) {
-                // An interrupt says nothing about the endpoint, so it does not delay the next caller.
-                if (!Thread.currentThread().isInterrupted()) {
-                    failedAt = clock.instant();
-                }
-                return previous.token();
-            }
-
-            warnIfMarginTooLong(renewed.token());
-            failedAt = null;
-            state = new TokenState(renewed, false);
-            return renewed.token();
+            return renewLocked(failureSeen);
         } finally {
             lock.unlock();
         }
+    }
+
+    // Called only while holding the lock.
+    private AccessToken renewLocked(final RuntimeException failureSeen) {
+        TokenState latest = state;
+        if (isFresh(latest)) return latest.issued().token();
+        // Share the failure instead of sending the same request again: during an outage, each waiting caller
+        // would otherwise retry in turn, and the last one would wait for all of them.
+        RuntimeException failure = lastFailure;
+        if (failure != failureSeen) throw shared(failure);
+        // After a failed renewal, keep the usable cached token instead of hitting the endpoint on every call.
+        if (failedAt != null && isUsable(latest) && isWithinRetryInterval()) {
+            return latest.issued().token();
+        }
+
+        IssuedToken previous = latest == null ? null : latest.issued();
+        IssuedToken renewed = renewOrRecordFailure(previous);
+        // renew() hands back the cached token when every renewal failed; nothing new to store or check.
+        if (renewed == previous) return keepAfterFailure(previous);
+        return storeRenewed(renewed);
+    }
+
+    // Called only while holding the lock. Records the failure for the callers waiting for this renewal.
+    private IssuedToken renewOrRecordFailure(final IssuedToken previous) {
+        try {
+            return renew(previous);
+        } catch (RuntimeException e) {
+            // An interrupt stops only this caller; callers waiting for it renew on their own.
+            if (!Thread.currentThread().isInterrupted()) lastFailure = e;
+            throw e;
+        }
+    }
+
+    // Called only while holding the lock, after every renewal failed and renew() kept the cached token.
+    private AccessToken keepAfterFailure(final IssuedToken previous) {
+        // An interrupt says nothing about the endpoint, so it does not delay the next caller.
+        if (!Thread.currentThread().isInterrupted()) failedAt = clock.instant();
+        return previous.token();
+    }
+
+    // Called only while holding the lock.
+    private AccessToken storeRenewed(final IssuedToken renewed) {
+        warnIfMarginTooLong(renewed.token());
+        failedAt = null;
+        state = new TokenState(renewed, false);
+        return renewed.token();
     }
 
     @Override
