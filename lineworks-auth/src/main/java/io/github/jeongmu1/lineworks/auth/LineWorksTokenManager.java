@@ -76,6 +76,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     static final Duration DEFAULT_MARGIN = Duration.ofMinutes(5);
     static final Duration DEFAULT_SAFETY_MARGIN = Duration.ofSeconds(30);
+    // Half the shortest token lifetime LINE WORKS issues (1 hour): up to this, a 1-hour token is still renewed at
+    // most once per half its lifetime. A longer safety margin only makes renewals more frequent.
+    static final Duration MAX_SAFETY_MARGIN = Duration.ofMinutes(30);
     static final Duration DEFAULT_RETRY_INTERVAL = Duration.ofSeconds(1);
     static final Duration DEFAULT_MAX_RETRY_INTERVAL = Duration.ofMinutes(5);
     // The longest delay after a failure a retry may fix, unless the retry interval is longer.
@@ -152,6 +155,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         Objects.requireNonNull(ticker, "ticker must not be null");
         Checks.requirePositive(builder.margin, "margin");
         Checks.requirePositive(builder.safetyMargin, "safetyMargin");
+        if (builder.safetyMargin.compareTo(MAX_SAFETY_MARGIN) > 0) {
+            throw new IllegalArgumentException("safetyMargin must not be longer than 30 minutes");
+        }
         Checks.requirePositive(builder.retryInterval, "retryInterval");
         // Left unset, the maximum is raised to retryInterval, so a long retryInterval alone keeps working.
         Duration maxRetry = builder.maxRetryIntervalSet
@@ -867,7 +873,12 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * Sets how long before expiry a cached token stops being returned while another thread renews it. Defaults
          * to 30 seconds.
          *
-         * @param safetyMargin the safety margin; must be positive and less than the renewal margin
+         * <p>It can be at most 30 minutes, half the shortest token lifetime LINE WORKS issues (1 hour): a longer
+         * one leaves a 1-hour token usable for less than half its lifetime, or not at all, and makes renewals more
+         * frequent.
+         *
+         * @param safetyMargin the safety margin; must be positive, at most 30 minutes, and less than the renewal
+         *     margin
          * @return this builder
          */
         public Builder safetyMargin(final Duration safetyMargin) {
@@ -1007,7 +1018,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} has no scope
          *     or a scope with a control character, a margin or a retry interval is not positive, {@code retryInterval}
          *     is greater than a {@code maxRetryInterval} that was set, a timeout is not
-         *     positive or is longer than 10 minutes, {@code margin} is not greater than {@code safetyMargin}, {@code tokenUri} is not an absolute
+         *     positive or is longer than 10 minutes, {@code safetyMargin} is longer than 30 minutes, {@code margin} is not greater than {@code safetyMargin}, {@code tokenUri} is not an absolute
          *     https URI or an http URI to a loopback host or has a port outside 1-65535, or {@code httpClient} follows redirects or has a connect
          *     timeout longer than 10 minutes
          * @throws IllegalStateException if both {@link #connectTimeout(Duration)} and {@link #httpClient(HttpClient)}

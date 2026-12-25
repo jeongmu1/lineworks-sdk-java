@@ -334,6 +334,34 @@ class LineWorksTokenManagerSpec extends Specification {
         Duration.ofSeconds(10) | Duration.ofSeconds(10) | "same"
     }
 
+    def "rejects safetyMargin longer than 30 minutes (#description)"(Duration margin, Duration safetyMargin, String description) {
+        when:
+        create([margin: margin, safetyMargin: safetyMargin])
+
+        then:
+        def e = thrown(IllegalArgumentException)
+        e.message == "safetyMargin must not be longer than 30 minutes"
+
+        where:
+        margin                | safetyMargin                          | description
+        Duration.ofHours(1)   | Duration.ofMinutes(30).plusNanos(1)   | "1 ns over"
+        Duration.ofHours(2)   | Duration.ofHours(1)                   | "the shortest token lifetime"
+        LineWorksTokenManager.DEFAULT_MARGIN | Duration.ofMinutes(31) | "also not less than margin"
+    }
+
+    def "accepts a 30-minute safetyMargin"() {
+        given:
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, margin: Duration.ofHours(1), safetyMargin: Duration.ofMinutes(30)])
+
+        when:
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        token.accessToken() == "at-1"
+    }
+
     def "issues a token with a signed JWT on the first call"() {
         given:
         def issued = new IssuedToken(new AccessToken("at-1", ["bot"] as Set, NOW + Duration.ofHours(1)), "rt-1")
@@ -664,14 +692,14 @@ class LineWorksTokenManagerSpec extends Specification {
         Duration.ofSeconds(50) | 25       | "50 seconds: renewed with 30 seconds left, the safety margin"
     }
 
-    def "renews instead of failing when the margins are too long to add to the clock"() {
-        given: "margins the builder accepts, but which no Instant can be moved by"
+    def "renews instead of failing when the margin is too long to add to the clock"() {
+        given: "a margin the builder accepts, but which no Instant can be moved by, and the longest safety margin"
         def clock = new MutableClock(NOW)
         def endpoint = Mock(TokenEndpoint)
         def manager = create([endpoint    : endpoint,
                               clock       : clock,
                               margin      : Duration.ofSeconds(Long.MAX_VALUE),
-                              safetyMargin: Duration.ofSeconds(Long.MAX_VALUE - 1)])
+                              safetyMargin: Duration.ofMinutes(30)])
 
         when: "the first call issues a token"
         manager.getToken()
