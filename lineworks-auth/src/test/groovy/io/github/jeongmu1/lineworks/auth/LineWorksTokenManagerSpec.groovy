@@ -2173,8 +2173,8 @@ class LineWorksTokenManagerSpec extends Specification {
 
         then: "one warning that points at a shared refresh token; a handler that asks for a token gets the delay"
         warnings.collect { new SimpleFormatter().formatMessage(it) } == [
-                "The API rejected the access token 3 times in a row; renewals are now delayed. If this keeps"
-                        + " happening, check that no other instance or server uses the same refresh token"]
+                "The API rejected the access token 3 times in a row; renewals are now delayed. If this keeps" +
+                        " happening, check that no other instance or server uses the same refresh token"]
         handler.lockHeld == [false]
         (handler.results[0] as LineWorksAuthException).error == "invalidate_backoff"
 
@@ -2279,12 +2279,7 @@ class LineWorksTokenManagerSpec extends Specification {
 
         when: "inside the margin, the refresh is interrupted"
         clock.instant = NOW + Duration.ofMinutes(56)
-        def kept
-        try {
-            kept = manager.getToken()
-        } finally {
-            Thread.interrupted()
-        }
+        def kept = clearingInterrupt { manager.getToken() }.result
 
         then:
         1 * endpoint.refresh("rt-1", _) >> {
@@ -2618,6 +2613,186 @@ class LineWorksTokenManagerSpec extends Specification {
         pool.shutdownNow()
     }
 
+    def "shares a failure with a caller that read the last failure while the renewal was still running"() {
+        given: "a renewal that stops after its refresh failed and before it decides to throw"
+        def clock = new KeepGateClock(new MutableClock(NOW))
+        def refreshes = new AtomicInteger()
+        def failure = unavailable()
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested -> issued("at-1", "rt-1", NOW + Duration.ofHours(1)) },
+                refresh: { String refreshToken, Set<String> requested ->
+                    refreshes.incrementAndGet()
+                    throw failure
+                }
+        ] as TokenEndpoint
+        def manager = create([endpoint: endpoint, clock: clock])
+        manager.getToken()
+        clock.delegate.instant = NOW + Duration.ofMinutes(59).plusSeconds(25)
+        def pool = Executors.newFixedThreadPool(2)
+
+        when: "with 35 seconds left, the refresh fails and the renewal stops before rechecking the token"
+        def renewer = pool.submit({
+            clock.gated = Thread.currentThread()
+            failureOrToken { manager.getToken() }
+        } as Callable)
+        assert clock.parked.await(5, TimeUnit.SECONDS)
+
+        and: "the token is no longer usable, and another caller reads the last failure and waits for the renewal"
+        clock.delegate.instant = NOW + Duration.ofMinutes(59).plusSeconds(35)
+        def waiter = pool.submit({ failureOrToken { manager.getToken() } } as Callable)
+        awaitQueued(manager, 1)
+        clock.resume.countDown()
+
+        then: "the renewal throws, and the waiting caller gets that failure instead of sending its own request"
+        renewer.get(5, TimeUnit.SECONDS).is(failure)
+        def shared = waiter.get(5, TimeUnit.SECONDS) as LineWorksAuthException
+        shared.cause.is(failure)
+        shared.message.startsWith("Token renewal failed in a concurrent call: ")
+        refreshes.get() == 1
+
+        cleanup:
+        clock.resume.countDown()
+        pool.shutdownNow()
+    }
+
+    def "does not try early right after a renewal that failed once the token was no longer usable"() {
+        given: "a token with 35 seconds left: past the margin but still usable"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(25)
+
+        when: "the refresh takes 10 seconds and fails, so the token is no longer usable when it ends"
+        def first = failureOf { manager.getToken() }
+
+        then:
+        1 * endpoint.refresh(_, _) >> {
+            clock.instant = clock.instant + Duration.ofSeconds(10)
+            throw unavailable()
+        }
+        first instanceof LineWorksAuthException
+
+        when: "the next call, within the delay"
+        def next = failureOf { manager.getToken() }
+
+        then: "that request was the token's early attempt; no other is sent"
+        0 * endpoint._
+        next.message.startsWith("Token renewal failed recently; ")
+    }
+
+    def "keeps the early attempt used when the thread is interrupted after the failure was recorded"() {
+        given: "a token with 25 seconds left: no longer usable"
+        def clock = new InterruptingClock(new MutableClock(NOW))
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        manager.getToken()
+        clock.delegate.instant = NOW + Duration.ofMinutes(59).plusSeconds(35)
+
+        when: "the refresh fails, and the thread is interrupted right after the failure was recorded"
+        try {
+            failureOf { manager.getToken() }
+        } finally {
+            Thread.interrupted()
+        }
+
+        then:
+        1 * endpoint.refresh(_, _) >> { throw unavailable() }
+
+        when: "the next call, within the delay"
+        def next = failureOf { manager.getToken() }
+
+        then: "the failed request used the early attempt; no other is sent"
+        0 * endpoint._
+        next.message.startsWith("Token renewal failed recently; ")
+    }
+
+    def "keeps the failure for later callers when an Error ends the renewal after the failure was recorded"() {
+        given: "a token with 25 seconds left, and a clock that fails once the refresh failure was recorded"
+        def clock = new HookClock(new MutableClock(NOW), { HookClock c ->
+            if (inManagerMethod("keepOrThrow") && !inManagerMethod("recordFailure")) {
+                c.fired = true
+                throw new Error("clock failed")
+            }
+        })
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        manager.getToken()
+        clock.delegate.instant = NOW + Duration.ofMinutes(59).plusSeconds(35)
+        clock.armed = true
+
+        when: "the refresh fails, and an Error comes right after the failure was recorded"
+        def first = failureOf { manager.getToken() }
+
+        then:
+        1 * endpoint.refresh(_, _) >> { throw unavailable() }
+        first instanceof Error
+
+        when: "the next call, within the delay"
+        def next = failureOf { manager.getToken() }
+
+        then: "it gets the failure, not a NullPointerException"
+        0 * endpoint._
+        next instanceof LineWorksAuthException
+        next.message.startsWith("Token renewal failed recently; ")
+    }
+
+    def "leaves the early attempt when the failed renewal returned the cached token, however late the clock is read"() {
+        given: "a token with 30.3 seconds left, and a clock that jumps 0.5 seconds if read after the renewal"
+        def clock = new HookClock(new MutableClock(NOW), { HookClock c ->
+            if (inManagerMethod("renewUsingEarlyAttempt") && !inManagerMethod("renewOrRecordFailure")) {
+                c.fired = true
+                c.delegate.instant = c.delegate.instant + Duration.ofMillis(500)
+            }
+        })
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        manager.getToken()
+        clock.delegate.instant = NOW + Duration.ofMinutes(59).plusMillis(29_700)
+        clock.armed = true
+
+        when: "the refresh fails while the token is usable, so the cached token is returned"
+        def kept = manager.getToken()
+
+        then:
+        1 * endpoint.refresh(_, _) >> { throw unavailable() }
+        kept.accessToken() == "at-1"
+
+        when: "0.5 seconds later, inside the delay, the token is no longer usable"
+        clock.delegate.instant = NOW + Duration.ofMinutes(59).plusMillis(30_200)
+        manager.getToken()
+
+        then: "the token's early attempt is still there"
+        1 * endpoint.refresh(_, _) >> issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+    }
+
+    def "keeps the failure for later callers when the thread is interrupted after the failure was recorded"() {
+        given: "a clock that interrupts the renewing thread while it records the failed issue"
+        def clock = new InterruptingClock(new MutableClock(NOW))
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def failure = unavailable()
+
+        when: "the first issue fails, and the thread is interrupted right after the failure was recorded"
+        def first = clearingInterrupt { failureOf { manager.getToken() } }.result
+
+        then:
+        1 * endpoint.issue(_, _) >> { throw failure }
+        first.is(failure)
+
+        when: "the next call, within the delay"
+        def next = failureOf { manager.getToken() }
+
+        then: "it gets a copy of that failure, not a NullPointerException"
+        0 * endpoint._
+        next instanceof LineWorksAuthException
+        next.cause.is(failure)
+    }
+
     def "does not share an interrupted renewal with the callers waiting for it"() {
         given:
         def interrupted = new LineWorksAuthException("Token request was interrupted", new InterruptedException())
@@ -2669,13 +2844,9 @@ class LineWorksTokenManagerSpec extends Specification {
 
         when: "inside the margin, the refresh is interrupted"
         clock.instant = NOW + Duration.ofMinutes(56)
-        def token
-        boolean interruptKept
-        try {
-            token = manager.getToken()
-        } finally {
-            interruptKept = Thread.interrupted()
-        }
+        def call = clearingInterrupt { manager.getToken() }
+        def token = call.result
+        def interruptKept = call.interrupted
 
         then:
         1 * endpoint.refresh("rt-1", _) >> {
@@ -2707,12 +2878,7 @@ class LineWorksTokenManagerSpec extends Specification {
 
         when: "at the safety margin, the refresh is interrupted"
         clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
-        boolean interruptKept
-        try {
-            manager.getToken()
-        } finally {
-            interruptKept = Thread.interrupted()
-        }
+        def call = clearingInterrupt { failureOf { manager.getToken() } }
 
         then:
         1 * endpoint.refresh("rt-1", _) >> {
@@ -2720,9 +2886,8 @@ class LineWorksTokenManagerSpec extends Specification {
             throw interrupted
         }
         0 * endpoint.issue(_, _)
-        def e = thrown(LineWorksAuthException)
-        e.is(interrupted)
-        interruptKept
+        call.result.is(interrupted)
+        call.interrupted
     }
 
     def "logs the cached-token warning after releasing the lock, so a handler that calls getToken() does not renew again"() {
@@ -3180,6 +3345,109 @@ class LineWorksTokenManagerSpec extends Specification {
             Thread.currentThread().stackTrace.any {
                 it.className == LineWorksTokenManager.name && it.methodName == "isUsable"
             }
+        }
+
+        @Override
+        ZoneId getZone() {
+            delegate.zone
+        }
+
+        @Override
+        Clock withZone(ZoneId zone) {
+            throw new UnsupportedOperationException()
+        }
+    }
+
+    /** Runs {@code call}, then clears the interrupt flag, so a test that interrupts itself leaves no flag behind. */
+    static Map clearingInterrupt(Closure call) {
+        try {
+            [result: call(), interrupted: Thread.interrupted()]
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
+    /** A clock that runs {@code hook} on each read once armed, until the hook sets {@code fired}. */
+    static class HookClock extends Clock {
+        final MutableClock delegate
+        final Closure hook
+        boolean armed
+        boolean fired
+
+        HookClock(MutableClock delegate, Closure hook) {
+            this.delegate = delegate
+            this.hook = hook
+        }
+
+        @Override
+        Instant instant() {
+            if (armed && !fired) hook(this)
+            delegate.instant()
+        }
+
+        @Override
+        ZoneId getZone() {
+            delegate.zone
+        }
+
+        @Override
+        Clock withZone(ZoneId zone) {
+            throw new UnsupportedOperationException()
+        }
+    }
+
+    /** Whether the calling thread is inside the given method of the manager. */
+    static boolean inManagerMethod(String method) {
+        Thread.currentThread().stackTrace.any { it.className == LineWorksTokenManager.name && it.methodName == method }
+    }
+
+    /** A clock that interrupts the calling thread once, inside {@code recordFailure}, as another thread might. */
+    static class InterruptingClock extends Clock {
+        final MutableClock delegate
+        boolean done
+
+        InterruptingClock(MutableClock delegate) {
+            this.delegate = delegate
+        }
+
+        @Override
+        Instant instant() {
+            if (!done && inManagerMethod("recordFailure")) {
+                done = true
+                Thread.currentThread().interrupt()
+            }
+            delegate.instant()
+        }
+
+        @Override
+        ZoneId getZone() {
+            delegate.zone
+        }
+
+        @Override
+        Clock withZone(ZoneId zone) {
+            throw new UnsupportedOperationException()
+        }
+    }
+
+    /** A clock that stops the {@code gated} thread once, inside {@code keepOrThrow}: after a failed renewal was recorded. */
+    static class KeepGateClock extends Clock {
+        final MutableClock delegate
+        final CountDownLatch parked = new CountDownLatch(1)
+        final CountDownLatch resume = new CountDownLatch(1)
+        volatile Thread gated
+
+        KeepGateClock(MutableClock delegate) {
+            this.delegate = delegate
+        }
+
+        @Override
+        Instant instant() {
+            if (Thread.currentThread().is(gated) && parked.count > 0 && inManagerMethod("keepOrThrow")) {
+                parked.countDown()
+                assert resume.await(5, TimeUnit.SECONDS)
+            }
+            delegate.instant()
         }
 
         @Override

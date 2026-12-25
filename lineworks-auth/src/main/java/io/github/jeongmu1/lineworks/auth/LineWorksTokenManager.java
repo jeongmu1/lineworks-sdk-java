@@ -106,6 +106,11 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     // Whether the running renewal was sent during the delay as the cached token's early attempt. Used only under lock.
     private boolean earlyAttempt;
 
+    // The failure of the running renewal, published to lastFailure only when the renewal ends: a caller that reads
+    // lastFailure before waiting must not see it early, or it would take the failure for one it already knew and
+    // renew again instead of sharing it. Used only under lock.
+    private RuntimeException pendingFailure;
+
     // The invalidate() calls in a row, and the delay after the latest one, or null for the first in a row. A renewal
     // that succeeds does not reset them: it is what the next 401 follows. Read and written only under lock.
     private int invalidations;
@@ -290,7 +295,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     /**
      * Renews, using up the cached token's early attempt if the token is not usable: any request with an unusable
-     * token does, so a regular one that fails is not followed by an early one right away. Called only while holding
+     * token does, so a regular one that fails is not followed by an early one right away. That includes a request
+     * that started while the token was usable and failed after it stopped being usable. Called only while holding
      * the lock.
      *
      * @param early whether the request is sent during the delay after a failure, as the token's early attempt
@@ -303,10 +309,15 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             return renewOrRecordFailure(latest == null ? null : latest.issued());
         } finally {
             earlyAttempt = false;
-            // An interrupt says nothing about the endpoint; leave the early attempt to the next caller.
-            if (usesEarlyAttempt && Thread.currentThread().isInterrupted()) {
-                // The lock is held, so no other write can come between this read and the write. state may have lost
-                // its refresh token meanwhile, so it is read again rather than taken from latest.
+            // The lock is held, so no other write can come between this read and the write. state may have lost its
+            // refresh token meanwhile, so it is read again rather than taken from latest.
+            RuntimeException failure = pendingFailure;
+            pendingFailure = null;
+            if (failure != null) {
+                // Published here however the renewal ended, an Error included: a delay must not start without it.
+                lastFailure = failure;
+            } else if (usesEarlyAttempt && Thread.currentThread().isInterrupted()) {
+                // An interrupt says nothing about the endpoint; leave the early attempt to the next caller.
                 TokenState current = state;
                 state = current.withEarlyAttemptUsed(false);
             }
@@ -318,8 +329,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         try {
             return renew(previous);
         } catch (RuntimeException e) {
-            // An interrupt stops only this caller; callers waiting for it renew on their own.
-            if (!Thread.currentThread().isInterrupted()) lastFailure = e;
+            // An interrupt stops only this caller; callers waiting for it renew on their own. A failure already
+            // recorded, with its delay started, is kept even if the interrupt came after it.
+            if (pendingFailure != null || !Thread.currentThread().isInterrupted()) pendingFailure = e;
             throw e;
         }
     }
@@ -333,7 +345,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     private void recordFailure(final LineWorksAuthException failure, final boolean permanent) {
         // An interrupt says nothing about the endpoint, so it does not delay the next caller.
         if (Thread.currentThread().isInterrupted()) return;
-        lastFailure = failure;
+        pendingFailure = failure;
         // A failed early attempt keeps the delay as it was: restarting it, longer, from now would delay recovery.
         if (earlyAttempt) return;
         Duration cap = permanent ? maxRetryInterval : transientRetryCap;
@@ -616,7 +628,13 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         // Recheck against the current time: the failed requests may have used up the safety margin.
         // The lock is held, so state still holds the access token passed in as previous (perhaps without its
         // refresh token).
-        if (!isUsable(state)) throw failure;
+        TokenState current = state;
+        if (!isUsable(current)) {
+            // This request was the token's early attempt, even if it started while the token was usable: decided
+            // here, from the same reading of the clocks as the throw.
+            if (current != null && !current.earlyAttemptUsed()) state = current.withEarlyAttemptUsed(true);
+            throw failure;
+        }
 
         pendingLogs.add(() -> LOGGER.log(
                 Level.WARNING,
