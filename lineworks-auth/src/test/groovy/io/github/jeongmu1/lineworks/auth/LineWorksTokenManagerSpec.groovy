@@ -6,6 +6,7 @@ import spock.lang.Specification
 import spock.util.time.MutableClock
 
 import java.net.http.HttpClient
+import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
 import java.time.Clock
 import java.time.Duration
@@ -869,7 +870,7 @@ class LineWorksTokenManagerSpec extends Specification {
         new LineWorksAuthException(302, null, null)                                       | "a 302 redirect"
         new LineWorksAuthException("Token request could not be sent", new IOException())  | "a transport failure"
         new LineWorksAuthException("Token request timed out after PT10S",
-                new java.net.http.HttpTimeoutException("timed out"))                      | "a timeout"
+                new HttpTimeoutException("timed out"))                                    | "a timeout"
     }
 
     def "throws the transient refresh failure without a JWT when the cached token is #description"(
@@ -982,7 +983,7 @@ class LineWorksTokenManagerSpec extends Specification {
         def endpoint = Mock(TokenEndpoint)
         def manager = create([endpoint: endpoint, clock: clock])
         def timeout = new LineWorksAuthException("Token request timed out after PT10S",
-                new java.net.http.HttpTimeoutException("timed out"))
+                new HttpTimeoutException("timed out"))
 
         when: "the first call issues a token"
         manager.getToken()
