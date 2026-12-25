@@ -17,7 +17,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
+import java.util.function.LongSupplier
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
@@ -1178,6 +1180,129 @@ class LineWorksTokenManagerSpec extends Specification {
         Duration.ZERO          | 0         | "not moved: still within the interval"
     }
 
+    def "judges the token age by elapsed time, not by the wall clock (#description)"(
+            Duration wall, int refreshes, String description) {
+        given: "a monotonic ticker that runs on while the wall clock jumps"
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + wall + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "56 minutes pass, inside the margin, while the wall clock jumps"
+        nanos.set(Duration.ofMinutes(56).toNanos())
+        clock.instant = NOW + wall
+        def token = manager.getToken()
+
+        then: "the token is renewed because of its real age"
+        refreshes * endpoint.refresh("rt-1", _) >> second
+        0 * endpoint.issue(_, _)
+        token == second.token()
+
+        where:
+        wall                    | refreshes | description
+        Duration.ofMinutes(26)  | 1         | "moved back 30 minutes"
+        Duration.ofMinutes(-60) | 1         | "moved back past the issue time"
+        Duration.ofMinutes(56)  | 1         | "did not jump"
+    }
+
+    def "does not hand out a token past its real lifetime, however far the wall clock moved back"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "one hour passes, but the wall clock shows the issue time, and every renewal fails"
+        nanos.set(Duration.ofHours(1).toNanos())
+        manager.getToken()
+
+        then: "the expired token is not returned"
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
+        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        thrown(LineWorksAuthException)
+    }
+
+    def "does not renew early when the wall clock jumps forward"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "one minute passes while the wall clock jumps two hours ahead"
+        nanos.set(Duration.ofMinutes(1).toNanos())
+        clock.instant = NOW + Duration.ofHours(2)
+        def token = manager.getToken()
+
+        then: "the token still has most of its lifetime"
+        0 * endpoint._
+        token == first.token()
+    }
+
+    def "measures the retry interval by elapsed time when the wall clock moves back"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+        def failed = Duration.ofMinutes(59)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, both the refresh and the reissue fail"
+        nanos.set(failed.toNanos())
+        clock.instant = NOW + failed
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
+        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+
+        when: "5 seconds pass while the wall clock moves back 30 seconds"
+        nanos.set((failed + Duration.ofSeconds(5)).toNanos())
+        clock.instant = NOW + failed - Duration.ofSeconds(30)
+        def kept = manager.getToken()
+
+        then: "still within the retry interval"
+        0 * endpoint._
+        kept == first.token()
+
+        when: "10 seconds have passed"
+        nanos.set((failed + Duration.ofSeconds(10)).toNanos())
+        def renewed = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> second
+        renewed == second.token()
+    }
+
     def "keeps the cached token after a failed renewal with the longest retry interval"() {
         given:
         def clock = new MutableClock(NOW)
@@ -1714,6 +1839,7 @@ class LineWorksTokenManagerSpec extends Specification {
         if (overrides.containsKey('connectTimeout')) builder.connectTimeout(overrides.connectTimeout)
         if (overrides.containsKey('requestTimeout')) builder.requestTimeout(overrides.requestTimeout)
         if (overrides.containsKey('clock')) builder.clock(overrides.clock)
+        if (overrides.containsKey('ticker')) builder.ticker(overrides.ticker)
         if (overrides.containsKey('httpClient')) builder.httpClient(overrides.httpClient)
         builder.build()
     }

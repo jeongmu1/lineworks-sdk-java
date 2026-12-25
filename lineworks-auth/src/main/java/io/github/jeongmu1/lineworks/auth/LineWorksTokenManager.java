@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 
 /**
  * Obtains, caches and renews LINE WORKS access tokens with service account (JWT) authentication.
@@ -70,9 +71,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     // then sees the stored outcome instead of renewing again. Used only under lock.
     private final List<Runnable> pendingLogs = new ArrayList<>();
 
-    // When every renewal last failed and the cached token was kept; null if renewal may be tried now. Read and
-    // written only under lock.
-    private Instant failedAt;
+    // The ticker value when every renewal last failed and the cached token was kept; null if renewal may be tried
+    // now. Read and written only under lock.
+    private Long failedAt;
 
     // The failure of the latest renewal, or null once a renewal succeeds; written only under lock. Each failure is a
     // new exception, so a different non-null reference after waiting for the lock means a renewal failed meanwhile
@@ -87,33 +88,33 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     private final Duration safetyMargin;
     private final Duration retryInterval;
     private final Clock clock;
+    // Monotonic nanoseconds, such as System.nanoTime(). Token age and the retry interval are measured with it, so a
+    // wall clock that jumps does not stretch a token past its lifetime. The clock only converts expiresAt.
+    private final LongSupplier ticker;
 
+    // Takes the builder instead of one parameter per setting; the values are checked here, not in the builder.
     private LineWorksTokenManager(
-            final JwtSigner jwtSigner,
-            final TokenEndpoint endpoint,
-            final Set<String> scopes,
-            final Duration margin,
-            final Duration safetyMargin,
-            final Duration retryInterval,
-            final Clock clock) {
+            final Builder builder, final JwtSigner jwtSigner, final TokenEndpoint endpoint, final LongSupplier ticker) {
         Objects.requireNonNull(jwtSigner, "jwtSigner must not be null");
         Objects.requireNonNull(endpoint, "endpoint must not be null");
-        Objects.requireNonNull(clock, "clock must not be null");
-        Checks.requirePositive(margin, "margin");
-        Checks.requirePositive(safetyMargin, "safetyMargin");
-        Checks.requirePositive(retryInterval, "retryInterval");
-        Set<String> normalizedScopes = Checks.normalizeScopes(scopes);
-        if (margin.compareTo(safetyMargin) <= 0) {
+        Objects.requireNonNull(builder.clock, "clock must not be null");
+        Objects.requireNonNull(ticker, "ticker must not be null");
+        Checks.requirePositive(builder.margin, "margin");
+        Checks.requirePositive(builder.safetyMargin, "safetyMargin");
+        Checks.requirePositive(builder.retryInterval, "retryInterval");
+        Set<String> normalizedScopes = Checks.normalizeScopes(builder.scopes);
+        if (builder.margin.compareTo(builder.safetyMargin) <= 0) {
             throw new IllegalArgumentException("margin must be greater than safetyMargin");
         }
 
         this.jwtSigner = jwtSigner;
         this.endpoint = endpoint;
         this.scopes = normalizedScopes;
-        this.margin = margin;
-        this.safetyMargin = safetyMargin;
-        this.retryInterval = retryInterval;
-        this.clock = clock;
+        this.margin = builder.margin;
+        this.safetyMargin = builder.safetyMargin;
+        this.retryInterval = builder.retryInterval;
+        this.clock = builder.clock;
+        this.ticker = ticker;
     }
 
     /**
@@ -200,16 +201,19 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     // Called only while holding the lock, after every renewal failed and renew() kept the cached token.
     private AccessToken keepAfterFailure(final IssuedToken previous) {
         // An interrupt says nothing about the endpoint, so it does not delay the next caller.
-        if (!Thread.currentThread().isInterrupted()) failedAt = clock.instant();
+        if (!Thread.currentThread().isInterrupted()) failedAt = ticker.getAsLong();
         return previous.token();
     }
 
     // Called only while holding the lock.
     private AccessToken storeRenewed(final IssuedToken renewed) {
-        warnIfMarginTooLong(renewed.token());
+        // Read the clock once, as close to the response as possible: from here on only the ticker counts.
+        long receivedAt = ticker.getAsLong();
+        Duration lifetime = Duration.between(clock.instant(), renewed.token().expiresAt());
+        warnIfMarginTooLong(lifetime);
         failedAt = null;
         lastFailure = null;
-        state = new TokenState(renewed, false);
+        state = new TokenState(renewed, false, receivedAt, lifetime);
         return renewed.token();
     }
 
@@ -224,7 +228,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
                     || !current.issued().token().equals(rejectedToken)) return;
 
             // Drop only the access token; the refresh token stays valid and is used for the next renewal.
-            state = new TokenState(current.issued(), true);
+            state = current.asInvalidated();
         } finally {
             lock.unlock();
         }
@@ -247,10 +251,11 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         return hasMoreThan(s, margin);
     }
 
-    // Compares the elapsed time instead of adding the interval to the clock, which overflows for huge intervals.
-    // A negative elapsed time means the wall clock moved back; it ends the interval instead of extending it.
+    // Compares the elapsed time instead of adding the interval to a point in time, which overflows for huge
+    // intervals. A negative elapsed time, possible only with a ticker taken from a clock that moved back, ends the
+    // interval instead of extending it.
     private boolean isWithinRetryInterval() {
-        Duration elapsed = Duration.between(failedAt, clock.instant());
+        Duration elapsed = Duration.ofNanos(ticker.getAsLong() - failedAt);
         return !elapsed.isNegative() && elapsed.compareTo(retryInterval) < 0;
     }
 
@@ -258,20 +263,16 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         return hasMoreThan(s, safetyMargin);
     }
 
-    // Compares the remaining lifetime instead of adding the margin to the clock, which overflows for huge margins.
+    // Compares the remaining lifetime instead of adding the margin to a point in time, which overflows for huge
+    // margins.
     private boolean hasMoreThan(TokenState s, Duration lead) {
-        return s != null
-                && !s.invalidated()
-                && Duration.between(clock.instant(), s.issued().token().expiresAt())
-                                .compareTo(lead)
-                        > 0;
+        return s != null && !s.invalidated() && s.remaining(ticker.getAsLong()).compareTo(lead) > 0;
     }
 
     // Called only while holding the lock.
-    private void warnIfMarginTooLong(AccessToken token) {
+    private void warnIfMarginTooLong(Duration lifetime) {
         if (marginWarned) return;
 
-        Duration lifetime = Duration.between(clock.instant(), token.expiresAt());
         if (margin.compareTo(lifetime) >= 0) {
             marginWarned = true;
             pendingLogs.add(() -> LOGGER.log(
@@ -334,7 +335,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      */
     private IssuedToken keepOrThrow(
             final IssuedToken previous, final LineWorksAuthException failure, final String what) {
-        // Recheck against the current clock: the failed requests may have used up the safety margin.
+        // Recheck against the current time: the failed requests may have used up the safety margin.
         // The lock is held, so state still holds the token passed in as previous.
         if (!isUsable(state)) throw failure;
 
@@ -370,12 +371,24 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     }
 
     /**
-     * The cached token and whether its access token was rejected by the API.
+     * The cached token, whether its access token was rejected by the API, and how long it had left when stored.
      *
      * @param issued the last issued token; its refresh token stays usable after invalidation
      * @param invalidated whether {@link #invalidate(AccessToken)} rejected the access token
+     * @param receivedAt the ticker value when the token was stored
+     * @param lifetime the time the token had left then, by its {@code expiresAt}
      */
-    private record TokenState(IssuedToken issued, boolean invalidated) {}
+    private record TokenState(IssuedToken issued, boolean invalidated, long receivedAt, Duration lifetime) {
+
+        /** The time left at the ticker value {@code now}. */
+        Duration remaining(final long now) {
+            return lifetime.minus(Duration.ofNanos(now - receivedAt));
+        }
+
+        TokenState asInvalidated() {
+            return new TokenState(issued, true, receivedAt, lifetime);
+        }
+    }
 
     /** Builder for {@link LineWorksTokenManager}. */
     public static final class Builder {
@@ -394,6 +407,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         private boolean httpClientSet;
         private Duration requestTimeout = HttpTokenEndpoint.DEFAULT_REQUEST_TIMEOUT;
         private Clock clock = Clock.systemUTC();
+        private boolean clockSet;
+        private LongSupplier ticker;
 
         private Builder(final ServiceAccountCredentials credentials, final Set<String> scopes) {
             this.credentials = credentials;
@@ -505,8 +520,16 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             return this;
         }
 
+        /** Replaces the wall clock. Unless {@link #ticker(LongSupplier)} is also called, it drives the ticker too. */
         Builder clock(final Clock clock) {
             this.clock = clock;
+            this.clockSet = true;
+            return this;
+        }
+
+        /** Replaces the monotonic nanosecond source, {@link System#nanoTime()} by default. */
+        Builder ticker(final LongSupplier ticker) {
+            this.ticker = ticker;
             return this;
         }
 
@@ -532,7 +555,16 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         public LineWorksTokenManager build() {
             JwtSigner jwtSigner = new JwtSigner(credentials, clock);
             TokenEndpoint resolved = endpoint != null ? endpoint : createEndpoint();
-            return new LineWorksTokenManager(jwtSigner, resolved, scopes, margin, safetyMargin, retryInterval, clock);
+            return new LineWorksTokenManager(this, jwtSigner, resolved, resolveTicker());
+        }
+
+        private LongSupplier resolveTicker() {
+            if (ticker != null) return ticker;
+            if (!clockSet || clock == null) return System::nanoTime;
+            // A test clock moves time by hand; count the ticker from it so both stay in step.
+            Clock source = clock;
+            Instant base = source.instant();
+            return () -> Duration.between(base, source.instant()).toNanos();
         }
 
         private TokenEndpoint createEndpoint() {
