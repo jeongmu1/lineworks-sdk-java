@@ -22,6 +22,7 @@ import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
 import java.util.logging.Logger
+import java.util.logging.SimpleFormatter
 
 class LineWorksTokenManagerSpec extends Specification {
 
@@ -1343,6 +1344,225 @@ class LineWorksTokenManagerSpec extends Specification {
         def e = thrown(LineWorksAuthException)
         e.is(interrupted)
         interruptKept
+    }
+
+    def "logs the cached-token warning after releasing the lock, so a handler that calls getToken() does not renew again"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def issueCalls = new AtomicInteger()
+        def refreshCalls = new AtomicInteger()
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    if (issueCalls.incrementAndGet() == 1) return first
+                    throw new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+                },
+                refresh: { String refreshToken, Set<String> requested ->
+                    refreshCalls.incrementAndGet()
+                    throw new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+                }
+        ] as TokenEndpoint
+        def manager = create([endpoint: endpoint, clock: clock])
+        def handler = new CallingHandler(manager)
+
+        when: "inside the margin, every renewal fails and the warning handler asks for a token"
+        manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(56)
+        JUL_LOGGER.addHandler(handler)
+        def token = manager.getToken()
+
+        then: "one refresh and one reissue; the handler runs outside the lock and gets the kept token"
+        token == first.token()
+        refreshCalls.get() == 1
+        issueCalls.get() == 2
+        handler.lockHeld == [false]
+        handler.results == [first.token()]
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+    }
+
+    def "logs the margin warning once after releasing the lock, even when its handler calls getToken()"() {
+        given: "a margin longer than the token lifetime, so each call renews"
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(1))
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK, margin: Duration.ofHours(2)])
+        def handler = new CallingHandler(manager)
+        JUL_LOGGER.addHandler(handler)
+
+        when:
+        def token = manager.getToken()
+
+        then: "the handler's call renews after the first token is stored"
+        1 * endpoint.issue(_, _) >> first
+        1 * endpoint.refresh("rt-1", _) >> second
+        0 * endpoint._
+        token == first.token()
+        handler.lockHeld == [false]
+        handler.results == [second.token()]
+
+        and:
+        warnings.size() == 1
+        warnings[0].message.startsWith("Refresh margin")
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+    }
+
+    def "warns after releasing the lock when the granted scopes differ from the #basis ones"(
+            String basis, Set<String> firstScopes, Set<String> secondScopes, String expected) {
+        given:
+        def clock = new MutableClock(NOW)
+        def first = new IssuedToken(new AccessToken("at-1", firstScopes, NOW + Duration.ofHours(1)), "rt-1")
+        def second = new IssuedToken(new AccessToken("at-2", secondScopes, NOW + Duration.ofHours(2)), "rt-2")
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, scopes: ["bot", "user.read"] as Set])
+        def handler = new CallingHandler(manager)
+        JUL_LOGGER.addHandler(handler)
+
+        when: "a token is issued, then refreshed inside the margin"
+        manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(56)
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, ["bot", "user.read"] as Set) >> first
+        1 * endpoint.refresh("rt-1", firstScopes) >> second
+        0 * endpoint._
+
+        and: "one warning with counts only, logged outside the lock; the handler gets the cached token"
+        warnings.collect { new SimpleFormatter().formatMessage(it) } == [expected]
+        handler.lockHeld == [false]
+        handler.results.every { it instanceof AccessToken }
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+
+        where:
+        basis                | firstScopes                       | secondScopes             | expected
+        "requested"          | ["bot"] as Set                    | ["bot"] as Set           | "Granted scopes differ from requested scopes (1 granted, 2 requested)"
+        "previously granted" | ["bot", "user.read"] as Set       | ["bot"] as Set           | "Granted scopes differ from previously granted scopes (1 granted, 2 previously granted)"
+    }
+
+    def "never logs scope values, even a token a response repeated as a scope"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def firstScopes = ["bot", "at-1-secret", "client-secret"] as Set
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+
+        when:
+        manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(56)
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> new IssuedToken(new AccessToken("at-1-secret", firstScopes, NOW + Duration.ofHours(1)), "rt-1")
+        1 * endpoint.refresh("rt-1", firstScopes) >> new IssuedToken(
+                new AccessToken("at-2", ["bot", "user.read"] as Set, NOW + Duration.ofHours(2)), "rt-2")
+
+        and: "both warnings give counts only"
+        def messages = warnings.collect { new SimpleFormatter().formatMessage(it) }
+        messages == ["Granted scopes differ from requested scopes (3 granted, 1 requested)",
+                     "Granted scopes differ from previously granted scopes (2 granted, 3 previously granted)"]
+        messages.every { !it.contains("secret") }
+    }
+
+    def "does not warn when the granted scopes match the requested ones in a different order"() {
+        given:
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK, scopes: ["bot", "user.read"] as LinkedHashSet])
+
+        when:
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> new IssuedToken(
+                new AccessToken("at-1", ["user.read", "bot"] as LinkedHashSet, NOW + Duration.ofHours(1)), "rt-1")
+        warnings.isEmpty()
+    }
+
+    def "does not renew again when getToken() is called on the renewing thread (#description)"(
+            boolean cached, Closure check, String description) {
+        given: "an endpoint that calls getToken() from inside its request, as a synchronous log handler might"
+        def clock = new MutableClock(NOW)
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+        def requests = new AtomicInteger()
+        def nested = []
+        LineWorksTokenManager manager
+        Closure callBack = {
+            // Cut the recursion the unguarded code runs into, so a failing run ends quickly.
+            if (requests.incrementAndGet() > 3) throw new IllegalStateException("recursed")
+            try {
+                nested << manager.getToken()
+            } catch (RuntimeException e) {
+                nested << e
+            }
+        }
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    if (!cached) callBack()
+                    first
+                },
+                refresh: { String refreshToken, Set<String> requested ->
+                    callBack()
+                    second
+                }
+        ] as TokenEndpoint
+        manager = create([endpoint: endpoint, clock: clock])
+
+        when:
+        if (cached) {
+            manager.getToken()
+            clock.instant = NOW + Duration.ofMinutes(56)
+        }
+        def token = manager.getToken()
+
+        then: "one request; the nested call does not send another"
+        token == (cached ? second : first).token()
+        requests.get() == 1
+        nested.size() == 1
+        check(nested[0], first.token())
+
+        where:
+        description                                  | cached | check
+        "returns the usable cached token"            | true   | { result, cachedToken -> result == cachedToken }
+        "throws when there is no usable cached token" | false  | { result, cachedToken ->
+            result instanceof IllegalStateException
+                    && result.message == "getToken() was called on the thread that is renewing the token, for example" +
+                    " from a log handler, and there is no usable cached token"
+        }
+    }
+
+    /** A log handler that calls getToken() on each WARNING, like one that forwards warnings to a bot. */
+    static class CallingHandler extends Handler {
+        final LineWorksTokenManager manager
+        final List<Boolean> lockHeld = []
+        final List results = []
+
+        CallingHandler(LineWorksTokenManager manager) {
+            this.manager = manager
+        }
+
+        @Override
+        void publish(LogRecord record) {
+            // Cut the recursion the old code runs into, so a failing run ends quickly.
+            if (record.level != Level.WARNING || lockHeld.size() >= 3) return
+            lockHeld << manager.@lock.heldByCurrentThread
+            try {
+                results << manager.getToken()
+            } catch (RuntimeException e) {
+                results << e
+            }
+        }
+
+        @Override
+        void flush() {}
+
+        @Override
+        void close() {}
     }
 
     /** Waits until {@code count} threads are queued on the manager's lock, up to 5 seconds. */

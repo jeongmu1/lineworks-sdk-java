@@ -38,8 +38,6 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(5);
     static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(10);
 
-    private static final System.Logger LOGGER = System.getLogger(HttpTokenEndpoint.class.getName());
-
     /**
      * The largest response body read, in bytes. A token response is under 1 KiB; the limit keeps a misdirected
      * {@code tokenUri} or a misbehaving proxy from filling the heap.
@@ -180,7 +178,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         form.put("assertion", assertion);
         // Sorted, so the request body does not change between runs; Set.copyOf has no stable order.
         form.put("scope", scopes.stream().sorted().collect(Collectors.joining(" ")));
-        return exchange(form, scopes, "requested");
+        return exchange(form, scopes);
     }
 
     @Override
@@ -189,7 +187,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         Objects.requireNonNull(scopes, "scopes must not be null");
         Map<String, String> form = form("refresh_token");
         form.put("refresh_token", refreshToken);
-        return exchange(form, scopes, "previously granted");
+        return exchange(form, scopes);
     }
 
     /** Starts a form with the fields every grant shares. */
@@ -202,17 +200,18 @@ final class HttpTokenEndpoint implements TokenEndpoint {
     }
 
     /**
-     * Sends the form. {@code expectedScopes} become the token's scopes when the response omits them;
-     * {@code expectedBasis} names where they came from in the scope mismatch warning.
+     * Sends the form. {@code expectedScopes} become the token's scopes when the response omits them. A different
+     * grant is returned as it is, without a log message: this runs under the token manager's lock, so the manager
+     * compares the scopes and logs after releasing it.
      */
-    private IssuedToken exchange(Map<String, String> form, Set<String> expectedScopes, String expectedBasis) {
+    private IssuedToken exchange(Map<String, String> form, Set<String> expectedScopes) {
         // expires_in counts from when the server generated the response, which is after this instant.
         Instant requestedAt = clock.instant();
         HttpResponse<String> response = send(form);
         if (response.statusCode() / 100 != 2) {
             throw toException(response, form);
         }
-        return toIssuedToken(response, expectedScopes, expectedBasis, requestedAt);
+        return toIssuedToken(response, expectedScopes, requestedAt);
     }
 
     private HttpResponse<String> send(Map<String, String> form) {
@@ -267,8 +266,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         return new LineWorksAuthException("Token request failed", cause);
     }
 
-    private IssuedToken toIssuedToken(
-            HttpResponse<String> response, Set<String> expectedScopes, String expectedBasis, Instant requestedAt) {
+    private IssuedToken toIssuedToken(HttpResponse<String> response, Set<String> expectedScopes, Instant requestedAt) {
         if (response.body() == null) {
             throw malformed(response, "body exceeds " + MAX_RESPONSE_BYTES + " bytes");
         }
@@ -294,7 +292,7 @@ final class HttpTokenEndpoint implements TokenEndpoint {
         }
         // A blank scope is treated like an absent one: the token keeps the expected scopes.
         Set<String> scopes = json.get("scope") instanceof String value && !Checks.isBlank(value)
-                ? grantedScopes(splitScopes(value), expectedScopes, expectedBasis)
+                ? splitScopes(value)
                 : expectedScopes;
         Instant expiresAt;
         try {
@@ -325,22 +323,6 @@ final class HttpTokenEndpoint implements TokenEndpoint {
             // reported below
         }
         throw malformed(response, "invalid expires_in");
-    }
-
-    /**
-     * Trusts the server's scopes, but warns when they differ from the expected ones. The warning gives only the
-     * counts: scope values come from the server, earlier ones included, and may repeat a secret or a token.
-     */
-    private static Set<String> grantedScopes(Set<String> granted, Set<String> expected, String expectedBasis) {
-        if (!granted.equals(expected)) {
-            LOGGER.log(
-                    System.Logger.Level.WARNING,
-                    "Granted scopes differ from {0} scopes ({1} granted, {2} {0})",
-                    expectedBasis,
-                    granted.size(),
-                    expected.size());
-        }
-        return granted;
     }
 
     private static Set<String> splitScopes(String scope) {

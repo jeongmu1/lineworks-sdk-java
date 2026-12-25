@@ -6,6 +6,8 @@ import java.net.http.HttpClient;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
@@ -58,6 +60,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     private volatile TokenState state;
 
     private boolean marginWarned;
+
+    // Log calls made while renewing, run by getToken() after it releases the lock: a handler that calls getToken()
+    // then sees the stored outcome instead of renewing again. Used only under lock.
+    private final List<Runnable> pendingLogs = new ArrayList<>();
 
     // When every renewal last failed and the cached token was kept; null if renewal may be tried now. Read and
     // written only under lock.
@@ -121,6 +127,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     public AccessToken getToken() {
         TokenState current = state;
         if (isFresh(current)) return current.issued().token();
+        // A call back on the renewing thread, such as from the endpoint, would otherwise renew again from scratch.
+        if (lock.isHeldByCurrentThread()) return reentered(current);
         // Read before waiting: a failure stored after this point ended a renewal this call waited for.
         RuntimeException failureSeen = lastFailure;
 
@@ -132,8 +140,25 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         try {
             return renewLocked(failureSeen);
         } finally {
+            List<Runnable> logs = takePendingLogs();
             lock.unlock();
+            logs.forEach(Runnable::run);
         }
+    }
+
+    /** Answers a getToken() call made while this thread holds the lock, without renewing. */
+    private AccessToken reentered(final TokenState current) {
+        if (isUsable(current)) return current.issued().token();
+        throw new IllegalStateException("getToken() was called on the thread that is renewing the token, for example"
+                + " from a log handler, and there is no usable cached token");
+    }
+
+    // Called only while holding the lock.
+    private List<Runnable> takePendingLogs() {
+        if (pendingLogs.isEmpty()) return List.of();
+        List<Runnable> logs = List.copyOf(pendingLogs);
+        pendingLogs.clear();
+        return logs;
     }
 
     // Called only while holding the lock.
@@ -241,20 +266,20 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
         Duration lifetime = Duration.between(clock.instant(), token.expiresAt());
         if (margin.compareTo(lifetime) >= 0) {
-            LOGGER.log(
+            marginWarned = true;
+            pendingLogs.add(() -> LOGGER.log(
                     Level.WARNING,
                     "Refresh margin {0} is not shorter than the token lifetime {1}; the token will be renewed on every"
                             + " call",
                     margin,
-                    lifetime);
-            marginWarned = true;
+                    lifetime));
         }
     }
 
     // Called only while holding the lock. Does not store the result; the caller does.
     private IssuedToken renew(final IssuedToken previous) {
         if (previous == null) {
-            return endpoint.issue(jwtSigner.sign(), scopes);
+            return issue();
         }
         if (previous.refreshToken() == null) {
             return reissueOrKeep(previous, null);
@@ -262,8 +287,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
         try {
             // The refresh request sends no scope, so the server keeps the earlier grant, which may be narrower.
-            IssuedToken refreshed =
-                    endpoint.refresh(previous.refreshToken(), previous.token().scopes());
+            Set<String> granted = previous.token().scopes();
+            IssuedToken refreshed = warnIfScopesDiffer(
+                    endpoint.refresh(previous.refreshToken(), granted), granted, "previously granted");
             if (refreshed.refreshToken() != null) return refreshed;
             // Without rotation the server omits refresh_token; keep using the previous one.
             return new IssuedToken(refreshed.token(), previous.refreshToken());
@@ -272,7 +298,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             if (Thread.currentThread().isInterrupted()) {
                 return keepOrThrow(previous, refreshingException, "Token refresh was interrupted");
             }
-            LOGGER.log(Level.DEBUG, "Token refresh failed; issuing a new token with a JWT", refreshingException);
+            pendingLogs.add(() -> LOGGER.log(
+                    Level.DEBUG, "Token refresh failed; issuing a new token with a JWT", refreshingException));
             return reissueOrKeep(previous, refreshingException);
         }
     }
@@ -284,7 +311,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      */
     private IssuedToken reissueOrKeep(final IssuedToken previous, final LineWorksAuthException refreshingException) {
         try {
-            return endpoint.issue(jwtSigner.sign(), scopes);
+            return issue();
         } catch (LineWorksAuthException issuingException) {
             if (refreshingException != null) issuingException.addSuppressed(refreshingException);
             String failed =
@@ -304,12 +331,35 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         // The lock is held, so state still holds the token passed in as previous.
         if (!isUsable(state)) throw failure;
 
-        LOGGER.log(
+        pendingLogs.add(() -> LOGGER.log(
                 Level.WARNING,
                 () -> what + "; returning the cached token that expires at "
                         + previous.token().expiresAt(),
-                failure);
+                failure));
         return previous;
+    }
+
+    // Called only while holding the lock.
+    private IssuedToken issue() {
+        return warnIfScopesDiffer(endpoint.issue(jwtSigner.sign(), scopes), scopes, "requested");
+    }
+
+    /**
+     * Keeps the server's scopes, but warns when they differ from the expected ones. The warning gives only the
+     * counts: scope values come from the server, earlier ones included, and may repeat a secret or a token. Called
+     * only while holding the lock.
+     */
+    private IssuedToken warnIfScopesDiffer(final IssuedToken issued, final Set<String> expected, final String basis) {
+        Set<String> granted = issued.token().scopes();
+        if (!granted.equals(expected)) {
+            pendingLogs.add(() -> LOGGER.log(
+                    Level.WARNING,
+                    "Granted scopes differ from {0} scopes ({1} granted, {2} {0})",
+                    basis,
+                    granted.size(),
+                    expected.size()));
+        }
+        return issued;
     }
 
     /**
