@@ -738,11 +738,11 @@ class HttpTokenEndpointSpec extends Specification {
     }
 
     def "wraps a body cut off before Content-Length"() {
-        given: "a server that declares 100 bytes, sends 10, then drops the connection"
-        respondCutOff(100, 10)
+        given: "a server that declares 100 bytes, sends the first 40 (through the access token), then drops the connection"
+        respondCutOff(100, 40)
 
         when:
-        endpoint().refresh("rt", SCOPES)
+        endpoint().refresh("jp1-sent-refresh", SCOPES)
 
         then: "it is a transport failure, not a malformed 2xx response"
         def e = thrown(LineWorksAuthException)
@@ -750,6 +750,10 @@ class HttpTokenEndpointSpec extends Specification {
         e.error == null
         e.message == "Token request could not be sent"
         e.cause instanceof IOException
+
+        and: "no message in the cause chain repeats the partial body or a sent secret"
+        def messages = causeChain(e)*.message.findAll()
+        messages.every { !it.contains("jp1-access") && !it.contains("jp1-sent-refresh") && !it.contains("client-secret") }
     }
 
     def "rejects a response body larger than the limit"() {
@@ -1092,6 +1096,13 @@ class HttpTokenEndpointSpec extends Specification {
             server.stop(0)
         }
         server.start()
+    }
+
+    /** The throwable and its causes, outermost first. */
+    static List<Throwable> causeChain(Throwable throwable) {
+        def chain = []
+        for (def t = throwable; t != null && !chain.contains(t); t = t.cause) chain << t
+        chain
     }
 
     /** Decodes an application/x-www-form-urlencoded body. */
