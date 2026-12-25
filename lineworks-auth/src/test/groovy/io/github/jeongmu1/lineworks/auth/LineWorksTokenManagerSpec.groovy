@@ -798,6 +798,209 @@ class LineWorksTokenManagerSpec extends Specification {
         token == reissued.token()
     }
 
+    // Refresh failure classification: only a refresh-token problem falls back to a JWT
+
+    def "issues a new token with a signed JWT when the refresh fails with #description"(
+            LineWorksAuthException refreshFailure, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def reissued = issued("at-2", "rt-2", NOW + Duration.ofMinutes(56) + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the token enters the margin and the refresh fails with an error that points at the refresh token"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        def token = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw refreshFailure }
+
+        then:
+        1 * endpoint.issue({ isJwt(it) }, ["bot"] as Set) >> reissued
+        token == reissued.token()
+
+        where:
+        refreshFailure                                                                | description
+        new LineWorksAuthException(400, "invalid_grant", "expired")                   | "400"
+        new LineWorksAuthException(401, "unauthorized_client", "bad refresh token")   | "401"
+        new LineWorksAuthException(403, "FORBIDDEN", null)                            | "403"
+        new LineWorksAuthException(404, null, null)                                   | "404"
+        new LineWorksAuthException(405, null, null)                                   | "405"
+        new LineWorksAuthException(499, null, null)                                   | "499"
+        LineWorksAuthException.malformedResponse(200, "missing access_token")         | "a malformed 200 response"
+        LineWorksAuthException.malformedResponse(204, "body is not a JSON object")    | "a malformed 204 response"
+    }
+
+    def "returns the usable cached token without a JWT when the refresh fails with #description"(
+            LineWorksAuthException refreshFailure, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, the refresh fails with a transient error"
+        clock.instant = NOW + Duration.ofMinutes(56)
+        def token = manager.getToken()
+
+        then: "a JWT request would fail the same way, so none is sent"
+        1 * endpoint.refresh("rt-1", _) >> { throw refreshFailure }
+        0 * endpoint.issue(_, _)
+        token == first.token()
+
+        where:
+        refreshFailure                                                                    | description
+        new LineWorksAuthException(429, "TOO_MANY_REQUESTS", "Too many requests.")        | "429"
+        new LineWorksAuthException(408, null, null)                                       | "408"
+        new LineWorksAuthException(500, null, null)                                       | "500"
+        new LineWorksAuthException(503, "temporarily_unavailable", "try again")           | "503"
+        new LineWorksAuthException(302, null, null)                                       | "a 302 redirect"
+        new LineWorksAuthException("Token request could not be sent", new IOException())  | "a transport failure"
+        new LineWorksAuthException("Token request timed out after PT10S",
+                new java.net.http.HttpTimeoutException("timed out"))                      | "a timeout"
+    }
+
+    def "throws the transient refresh failure without a JWT when the cached token is #description"(
+            Duration elapsed, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshFailure = new LineWorksAuthException(429, "TOO_MANY_REQUESTS", "Too many requests.")
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the refresh fails with a transient error after the token stopped being usable"
+        clock.instant = NOW + elapsed
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw refreshFailure }
+        0 * endpoint.issue(_, _)
+        def e = thrown(LineWorksAuthException)
+        e.is(refreshFailure)
+
+        where:
+        elapsed                                | description
+        Duration.ofMinutes(59).plusSeconds(30) | "exactly at the safety margin"
+        Duration.ofMinutes(61)                 | "already expired"
+    }
+
+    def "refreshes with the same refresh token after a transient refresh failure"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the refresh fails with a transient error after the token stopped being usable"
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
+        0 * endpoint.issue(_, _)
+        thrown(LineWorksAuthException)
+
+        when: "the next call"
+        def token = manager.getToken()
+
+        then: "the refresh token was not the problem, so it is used again"
+        1 * endpoint.refresh("rt-1", _) >> second
+        0 * endpoint.issue(_, _)
+        token == second.token()
+    }
+
+    def "drops a rejected refresh token when the reissue also fails, while the cached token is #description"(
+            Duration elapsed, Duration next, boolean kept, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def reissued = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+        def refreshFailure = new LineWorksAuthException(401, "unauthorized_client", "bad refresh token")
+        def issueFailure = new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "the refresh token is rejected and the reissue fails"
+        clock.instant = NOW + elapsed
+        def result = failureOrToken { manager.getToken() }
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw refreshFailure }
+
+        then:
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        kept ? result == first.token() : result.is(issueFailure)
+
+        when: "the next attempt, after the retry interval"
+        clock.instant = NOW + elapsed + next
+        def token = manager.getToken()
+
+        then: "it goes straight to a JWT instead of sending the rejected refresh token again"
+        0 * endpoint.refresh(_, _)
+        1 * endpoint.issue({ isJwt(it) }, _) >> reissued
+        token == reissued.token()
+
+        where:
+        elapsed                                | next                   | kept  | description
+        Duration.ofMinutes(56)                 | Duration.ofSeconds(10) | true  | "usable"
+        Duration.ofMinutes(59).plusSeconds(30) | Duration.ZERO          | false | "not usable"
+    }
+
+    def "a renewal takes one request timeout, not two, when the refresh times out"() {
+        given: "an endpoint that times out on the refresh"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def timeout = new LineWorksAuthException("Token request timed out after PT10S",
+                new java.net.http.HttpTimeoutException("timed out"))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the token is past the safety margin and the refresh times out"
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        manager.getToken()
+
+        then: "no JWT request follows, so the caller waits for one request only"
+        1 * endpoint.refresh("rt-1", _) >> { throw timeout }
+        0 * endpoint.issue(_, _)
+        def e = thrown(LineWorksAuthException)
+        e.is(timeout)
+    }
+
     def "issues a new token with a signed JWT when the cached token has no refresh token"() {
         given:
         def clock = new MutableClock(NOW)
@@ -1115,13 +1318,13 @@ class LineWorksTokenManagerSpec extends Specification {
         then:
         1 * endpoint.issue(_, _) >> first
 
-        when: "inside the margin, both the refresh and the reissue fail"
+        when: "inside the margin, the refresh fails with a transient error"
         clock.instant = failed
         manager.getToken()
 
         then:
         1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
-        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        0 * endpoint.issue(_, _)
 
         when: "a call within the retry interval"
         clock.instant = failed + Duration.ofSeconds(9)
@@ -1156,13 +1359,13 @@ class LineWorksTokenManagerSpec extends Specification {
         then:
         1 * endpoint.issue(_, _) >> first
 
-        when: "inside the margin, both the refresh and the reissue fail"
+        when: "inside the margin, the refresh fails with a transient error"
         clock.instant = failed
         manager.getToken()
 
         then:
         1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
-        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        0 * endpoint.issue(_, _)
 
         when: "the wall clock moves back, for example after an NTP correction"
         clock.instant = failed - back
@@ -1232,7 +1435,7 @@ class LineWorksTokenManagerSpec extends Specification {
 
         then: "the expired token is not returned"
         1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
-        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        0 * endpoint.issue(_, _)
         thrown(LineWorksAuthException)
     }
 
@@ -1291,7 +1494,7 @@ class LineWorksTokenManagerSpec extends Specification {
             if (renews) return second
             throw new LineWorksAuthException(503, null, null)
         }
-        (renews ? 0 : 1) * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        0 * endpoint.issue(_, _)
         renews ? token == second.token() : failure != null
 
         where:
@@ -1344,14 +1547,14 @@ class LineWorksTokenManagerSpec extends Specification {
         then:
         1 * endpoint.issue(_, _) >> first
 
-        when: "inside the margin, both the refresh and the reissue fail"
+        when: "inside the margin, the refresh fails with a transient error"
         nanos.set(failed.toNanos())
         clock.instant = NOW + failed
         manager.getToken()
 
         then:
         1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
-        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        0 * endpoint.issue(_, _)
 
         when: "5 seconds pass while the wall clock moves back 30 seconds"
         nanos.set((failed + Duration.ofSeconds(5)).toNanos())
@@ -1385,13 +1588,13 @@ class LineWorksTokenManagerSpec extends Specification {
         then:
         1 * endpoint.issue(_, _) >> first
 
-        when: "inside the margin, both the refresh and the reissue fail"
+        when: "inside the margin, the refresh fails with a transient error"
         clock.instant = failed
         def kept = manager.getToken()
 
         then: "the cached token is returned"
         1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
-        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        0 * endpoint.issue(_, _)
         kept == first.token()
 
         when: "a later call while the token is still usable"
@@ -1416,13 +1619,13 @@ class LineWorksTokenManagerSpec extends Specification {
         then:
         1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
 
-        when: "both renewals fail 39 seconds before expiry"
+        when: "the refresh fails with a transient error 39 seconds before expiry"
         clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(21)
         manager.getToken()
 
         then:
         1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
-        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        0 * endpoint.issue(_, _)
 
         when: "9 seconds later the cached token reaches the safety margin, within the retry interval"
         clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
@@ -1604,10 +1807,10 @@ class LineWorksTokenManagerSpec extends Specification {
         JUL_LOGGER.addHandler(handler)
         def token = manager.getToken()
 
-        then: "one refresh and one reissue; the handler runs outside the lock and gets the kept token"
+        then: "one refresh and no reissue; the handler runs outside the lock and gets the kept token"
         token == first.token()
         refreshCalls.get() == 1
-        issueCalls.get() == 2
+        issueCalls.get() == 1
         handler.lockHeld == [false]
         handler.results == [first.token()]
 
@@ -1687,7 +1890,7 @@ class LineWorksTokenManagerSpec extends Specification {
         def clock = new MutableClock(NOW)
         def endpoint = Mock(TokenEndpoint)
         def manager = create([endpoint: endpoint, clock: clock])
-        def earlier = new LineWorksAuthException(400, "invalid_request", "client_id or client_secret is not valid.")
+        def earlier = new LineWorksAuthException(503, "temporarily_unavailable", "try again")
         def interrupted = new LineWorksAuthException("Token request was interrupted", new InterruptedException())
         def handler = new CallingHandler(manager, Level.FINE)
         def level = JUL_LOGGER.level
@@ -1698,15 +1901,16 @@ class LineWorksTokenManagerSpec extends Specification {
         then:
         1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
 
-        when: "at the safety margin, the refresh and the reissue fail: the last failure is stored"
+        when: "at the safety margin, the refresh fails with a transient error: the last failure is stored"
         JUL_LOGGER.level = Level.FINE
         JUL_LOGGER.addHandler(handler)
         clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
         failureOf { manager.getToken() }
 
-        then:
-        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(401, "unauthorized_client", "bad") }
-        1 * endpoint.issue(_, _) >> { throw earlier }
+        then: "the refresh token is kept, and nothing is logged"
+        1 * endpoint.refresh("rt-1", _) >> { throw earlier }
+        0 * endpoint.issue(_, _)
+        handler.results.isEmpty()
 
         when: "the next refresh fails and its reissue is interrupted, which is not stored as the last failure"
         def thrownByCall = failureOf { manager.getToken() }
@@ -1720,8 +1924,8 @@ class LineWorksTokenManagerSpec extends Specification {
         }
         thrownByCall.is(interrupted)
         interruptKept
-        handler.results.size() == 2
-        (handler.results[1] as LineWorksAuthException).cause.is(interrupted)
+        handler.results.size() == 1
+        (handler.results[0] as LineWorksAuthException).cause.is(interrupted)
 
         cleanup:
         JUL_LOGGER.removeHandler(handler)
@@ -2052,6 +2256,15 @@ class LineWorksTokenManagerSpec extends Specification {
             return e
         }
         throw new AssertionError("expected a failure")
+    }
+
+    /** The token the call returns, or the failure it throws. */
+    static Object failureOrToken(Closure call) {
+        try {
+            call()
+        } catch (LineWorksAuthException e) {
+            e
+        }
     }
 
     static boolean isJwt(String value) {

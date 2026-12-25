@@ -362,10 +362,31 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             if (Thread.currentThread().isInterrupted()) {
                 return keepOrThrow(previous, refreshingException, "Token refresh was interrupted");
             }
+            // A JWT request goes to the same endpoint, so it would fail the same way on a transient error and only
+            // add load while the endpoint is rate limiting or down.
+            if (!isRefreshTokenProblem(refreshingException)) {
+                return keepOrThrow(previous, refreshingException, "Token refresh failed");
+            }
+            // Drop the rejected refresh token, so a later attempt does not send it again when this reissue fails.
+            // The lock is held, so no other write can come between this read and the write.
+            TokenState current = state;
+            state = current.withoutRefreshToken();
             pendingLogs.add(() -> LOGGER.log(
                     Level.DEBUG, "Token refresh failed; issuing a new token with a JWT", refreshingException));
             return reissueOrKeep(previous, refreshingException);
         }
+    }
+
+    /**
+     * Whether a failed refresh points at the refresh token rather than at the endpoint: any 4xx except 408 and 429,
+     * or a malformed 2xx. The code for an expired or evicted refresh token is not documented (a bogus one gives
+     * {@code 401 unauthorized_client}), so every such 4xx falls back to a JWT, which costs one request. 408, 429, other
+     * statuses and failures without a response (status 0) are transient.
+     */
+    static boolean isRefreshTokenProblem(final LineWorksAuthException failure) {
+        int status = failure.getStatus();
+        if (status / 100 == 2) return true;
+        return status / 100 == 4 && status != 408 && status != 429;
     }
 
     /**
@@ -392,7 +413,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     private IssuedToken keepOrThrow(
             final IssuedToken previous, final LineWorksAuthException failure, final String what) {
         // Recheck against the current time: the failed requests may have used up the safety margin.
-        // The lock is held, so state still holds the token passed in as previous.
+        // The lock is held, so state still holds the access token passed in as previous (perhaps without its
+        // refresh token).
         if (!isUsable(state)) throw failure;
 
         pendingLogs.add(() -> LOGGER.log(
@@ -451,6 +473,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
         TokenState asInvalidated() {
             return new TokenState(issued, true, requestedAt, lifetime);
+        }
+
+        TokenState withoutRefreshToken() {
+            return new TokenState(new IssuedToken(issued.token(), null), invalidated, requestedAt, lifetime);
         }
     }
 
