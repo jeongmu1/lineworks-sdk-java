@@ -2,9 +2,12 @@
 
 English | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-> Unofficial Java SDK for the LINE WORKS API 2.0. Not affiliated with or endorsed by LINE WORKS Corp.
+> Unofficial Java SDK for the LINE WORKS API 2.0. Not affiliated with or endorsed by LINE WORKS Corp. or NAVER Cloud Corp.
 
 Status: **work in progress** (0.1.0-SNAPSHOT)
+
+NAVER WORKS (the Korean edition of LINE WORKS) uses the same API 2.0 according to the official docs, but it has
+not been tested yet. NAVER WORKS for Gov is not supported.
 
 ## Modules
 - `lineworks-auth` — service account (JWT) authentication with token caching and automatic renewal. No runtime dependencies.

@@ -2,9 +2,12 @@
 
 [English](README.md) | [日本語](README.ja.md) | 한국어
 
-> LINE WORKS API 2.0용 비공식 Java SDK입니다. LINE WORKS Corp.와는 관련이 없습니다.
+> LINE WORKS API 2.0용 비공식 Java SDK입니다. LINE WORKS Corp., 네이버클라우드와는 관련이 없습니다.
 
 상태: **개발 중** (0.1.0-SNAPSHOT)
+
+네이버웍스(NAVER WORKS)도 공식 문서상으로는 같은 API 2.0을 쓰지만, 아직 실제로 테스트하지는 않았습니다.
+공공 네이버웍스(Gov)는 지원하지 않습니다.
 
 ## 모듈
 - `lineworks-auth` — 서비스 계정(JWT) 인증을 처리합니다. 토큰을 캐시하고 만료 전에 알아서 갱신합니다. 런타임 의존성은 없습니다.
