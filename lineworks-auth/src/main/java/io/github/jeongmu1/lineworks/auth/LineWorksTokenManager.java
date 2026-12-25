@@ -35,7 +35,10 @@ import java.util.function.LongSupplier;
  * 429, which a retry does not fix (a wrong client secret, for example), it grows up to the
  * {@linkplain Builder#maxRetryInterval(Duration) maximum retry interval}; after any other failure, up to 1 minute, or
  * the retry interval if that is longer, but never above the maximum. A successful renewal resets it, and an interrupted
- * one neither starts nor lengthens it.
+ * one neither starts nor lengthens it. One request is sent even during the delay: the first renewal after the cached
+ * token stops being usable, by entering the safety margin or through {@link #invalidate(AccessToken)}, so a caller does
+ * not get a failure while the endpoint may have recovered. Each token gets one such request; if it fails, the delay
+ * ends as it would have.
  *
  * <p>Only one renewal runs at a time. While it runs, other callers get the cached token if it is outside the safety
  * margin, and wait for the renewal otherwise. Callers that waited get its outcome: if it failed, they get a
@@ -90,6 +93,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     // The delay after the latest failed renewal, or null once a renewal succeeds. Read and written only under lock.
     private Backoff backoff;
+
+    // Whether the running renewal was sent during the delay as the cached token's early attempt. Used only under lock.
+    private boolean earlyAttempt;
 
     // The failure of the latest renewal, whether it threw or kept the cached token, or null once a renewal succeeds;
     // written only under lock. Each failure is a new exception, so a different non-null reference after waiting for
@@ -249,11 +255,14 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             if (isUsable(latest)) return latest.issued().token();
             throw shared(failure);
         }
-        // After a failed renewal, send no request until the delay has passed, with or without a usable token.
+        // After a failed renewal, send no request until the delay has passed, with or without a usable token. The
+        // exception is the first request after the cached token stopped being usable: the failure becomes visible to
+        // callers there, so try once in case the endpoint has recovered.
+        boolean usable = isUsable(latest);
         Duration untilNext = untilNextAttempt();
         if (untilNext != null) {
-            if (isUsable(latest)) return latest.issued().token();
-            throw recent(failure, untilNext);
+            if (usable) return latest.issued().token();
+            if (latest == null || latest.earlyAttemptUsed()) throw recent(failure, untilNext);
         }
 
         IssuedToken previous = latest == null ? null : latest.issued();
@@ -261,10 +270,35 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         // that moves back while the request runs cannot lengthen the stored lifetime.
         long requestTicker = ticker.getAsLong();
         Instant requestWall = clock.instant();
-        IssuedToken renewed = renewOrRecordFailure(previous);
+        IssuedToken renewed = renewUsingEarlyAttempt(latest, usable, untilNext != null);
         // renew() hands back the cached token when every renewal failed; nothing new to store or check.
         if (renewed == previous) return previous.token();
         return storeRenewed(renewed, requestTicker, requestWall);
+    }
+
+    /**
+     * Renews, using up the cached token's early attempt if the token is not usable: any request with an unusable
+     * token does, so a regular one that fails is not followed by an early one right away. Called only while holding
+     * the lock.
+     *
+     * @param early whether the request is sent during the delay after a failure, as the token's early attempt
+     */
+    private IssuedToken renewUsingEarlyAttempt(final TokenState latest, final boolean usable, final boolean early) {
+        boolean usesEarlyAttempt = latest != null && !usable && !latest.earlyAttemptUsed();
+        if (usesEarlyAttempt) state = latest.withEarlyAttemptUsed(true);
+        earlyAttempt = early;
+        try {
+            return renewOrRecordFailure(latest == null ? null : latest.issued());
+        } finally {
+            earlyAttempt = false;
+            // An interrupt says nothing about the endpoint; leave the early attempt to the next caller.
+            if (usesEarlyAttempt && Thread.currentThread().isInterrupted()) {
+                // The lock is held, so no other write can come between this read and the write. state may have lost
+                // its refresh token meanwhile, so it is read again rather than taken from latest.
+                TokenState current = state;
+                state = current.withEarlyAttemptUsed(false);
+            }
+        }
     }
 
     // Called only while holding the lock. Records the failure for the callers waiting for this renewal.
@@ -288,6 +322,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         // An interrupt says nothing about the endpoint, so it does not delay the next caller.
         if (Thread.currentThread().isInterrupted()) return;
         lastFailure = failure;
+        // A failed early attempt keeps the delay as it was: restarting it, longer, from now would delay recovery.
+        if (earlyAttempt) return;
         Duration cap = permanent ? maxRetryInterval : transientRetryCap;
         Duration previous = backoff == null ? null : backoff.delay();
         backoff = new Backoff(nextDelay(previous, retryInterval, cap), ticker.getAsLong(), clock.instant());
@@ -319,7 +355,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         warnIfMarginTooLong(lifetime);
         backoff = null;
         lastFailure = null;
-        state = new TokenState(renewed, false, requestTicker, lifetime);
+        state = new TokenState(renewed, false, requestTicker, lifetime, false);
         return renewed.token();
     }
 
@@ -537,8 +573,11 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      * @param invalidated whether {@link #invalidate(AccessToken)} rejected the access token
      * @param requestedAt the ticker value when the request for the token started
      * @param lifetime the time from the start of that request to {@code expiresAt}
+     * @param earlyAttemptUsed whether a renewal was sent since the token stopped being usable, which uses up the one
+     *     request allowed during the delay after a failure
      */
-    private record TokenState(IssuedToken issued, boolean invalidated, long requestedAt, Duration lifetime) {
+    private record TokenState(
+            IssuedToken issued, boolean invalidated, long requestedAt, Duration lifetime, boolean earlyAttemptUsed) {
 
         /**
          * The time left: the shorter of the lifetime minus the ticks since {@code requestedAt}, and the time from
@@ -551,11 +590,16 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         }
 
         TokenState asInvalidated() {
-            return new TokenState(issued, true, requestedAt, lifetime);
+            return new TokenState(issued, true, requestedAt, lifetime, earlyAttemptUsed);
         }
 
         TokenState withoutRefreshToken() {
-            return new TokenState(new IssuedToken(issued.token(), null), invalidated, requestedAt, lifetime);
+            return new TokenState(
+                    new IssuedToken(issued.token(), null), invalidated, requestedAt, lifetime, earlyAttemptUsed);
+        }
+
+        TokenState withEarlyAttemptUsed(final boolean used) {
+            return new TokenState(issued, invalidated, requestedAt, lifetime, used);
         }
     }
 
