@@ -561,8 +561,8 @@ class HttpTokenEndpointSpec extends Specification {
         "refresh" | '123'  | "sends a non-string scope"
     }
 
-    def "#call keeps the granted scopes and warns when they differ from the #basis ones"(String call, String basis) {
-        given:
+    def "#call keeps the granted scopes without logging when they differ from the expected ones"(String call) {
+        given: "the token manager compares the scopes and warns once it has released its lock"
         respond(200, '{"access_token":"at","expires_in":"3600","scope":"bot user.read"}')
 
         when:
@@ -570,44 +570,6 @@ class HttpTokenEndpointSpec extends Specification {
 
         then:
         issued.token().scopes() == ["bot", "user.read"] as Set
-        warnings == ["Granted scopes differ from " + basis + " scopes (2 granted, 1 " + basis + ")"]
-
-        where:
-        call      | basis
-        "issue"   | "requested"
-        "refresh" | "previously granted"
-    }
-
-    def "never logs scope values, even a token an earlier response repeated as a scope"() {
-        given: "a first response that repeats its own access token as a scope"
-        respond(200, '{"access_token":"at-1-secret","refresh_token":"rt-1","expires_in":"3600",'
-                + '"scope":"bot at-1-secret client-secret"}')
-        def first = endpoint().issue("jwt", ["bot"] as Set)
-        server.stop(0)
-
-        and: "a refresh, with the scopes the first token was granted, that grants different scopes"
-        respond(200, '{"access_token":"at-2","expires_in":"3600","scope":"bot user.read"}')
-
-        when:
-        endpoint().refresh("rt-1", first.token().scopes())
-
-        then: "the token keeps the scopes as granted"
-        first.token().scopes() == ["bot", "at-1-secret", "client-secret"] as Set
-
-        and: "both warnings give counts only"
-        warnings == ["Granted scopes differ from requested scopes (3 granted, 1 requested)",
-                     "Granted scopes differ from previously granted scopes (2 granted, 3 previously granted)"]
-        warnings.every { !it.contains("secret") }
-    }
-
-    def "#call does not warn when the granted scopes match in a different order"(String call) {
-        given:
-        respond(200, '{"access_token":"at","expires_in":"3600","scope":"user.read bot"}')
-
-        when:
-        exchange(endpoint(), call, ["bot", "user.read"] as LinkedHashSet)
-
-        then:
         warnings.isEmpty()
 
         where:

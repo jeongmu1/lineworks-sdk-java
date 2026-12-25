@@ -5,23 +5,26 @@ import com.sun.net.httpserver.HttpServer
 import spock.lang.Specification
 import spock.util.time.MutableClock
 
-import java.net.InetSocketAddress
-import java.net.ProxySelector
 import java.net.http.HttpClient
 import java.nio.charset.StandardCharsets
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import java.util.function.LongSupplier
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
 import java.util.logging.Logger
+import java.util.logging.SimpleFormatter
 
 class LineWorksTokenManagerSpec extends Specification {
 
@@ -261,9 +264,9 @@ class LineWorksTokenManagerSpec extends Specification {
         e.message == "scopes must not contain control characters: \"$shown\""
 
         where:
-        scope          | shown               | description
-        "bot\u0000"    | "bot\\u0000"       | "NUL"
-        "user\u007Fx"  | "user\\u007Fx"     | "DEL"
+        scope            | shown             | description
+        "bot\u0000"      | "bot\\u0000"      | "NUL"
+        "user\u007Fx"    | "user\\u007Fx"    | "DEL"
         "\u0085bot.read" | "\\u0085bot.read" | "C1 control"
     }
 
@@ -279,12 +282,12 @@ class LineWorksTokenManagerSpec extends Specification {
         1 * endpoint.issue(_, sent) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
 
         where:
-        scopes                                  | sent
-        ["bot user"] as Set                     | ["bot", "user"] as Set
-        ["bot\n", "bot"] as Set                 | ["bot"] as Set
-        ["bot\u3000user\u00A0bot.read"] as Set  | ["bot", "user", "bot.read"] as Set
-        ["", "bot"] as Set                      | ["bot"] as Set
-        [" bot.read ", "\uFEFFbot"] as Set      | ["bot", "bot.read"] as Set
+        scopes                                 | sent
+        ["bot user"] as Set                    | ["bot", "user"] as Set
+        ["bot\n", "bot"] as Set                | ["bot"] as Set
+        ["bot\u3000user\u00A0bot.read"] as Set | ["bot", "user", "bot.read"] as Set
+        ["", "bot"] as Set                     | ["bot"] as Set
+        [" bot.read ", "\uFEFFbot"] as Set     | ["bot", "bot.read"] as Set
     }
 
     def "rejects safetyMargin not less than margin (#description)"(Duration margin, Duration safetyMargin, String description) {
@@ -502,9 +505,9 @@ class LineWorksTokenManagerSpec extends Specification {
         e.suppressed.toList() == [refreshFailure]
 
         where:
-        perRequest              | description
-        Duration.ofSeconds(10)  | "ends inside the safety margin"
-        Duration.ofSeconds(20)  | "ends past expiry"
+        perRequest             | description
+        Duration.ofSeconds(10) | "ends inside the safety margin"
+        Duration.ofSeconds(20) | "ends past expiry"
     }
 
     def "warns with both causes and without the margin warning when it returns the cached token"() {
@@ -561,10 +564,10 @@ class LineWorksTokenManagerSpec extends Specification {
         given: "margins the builder accepts, but which no Instant can be moved by"
         def clock = new MutableClock(NOW)
         def endpoint = Mock(TokenEndpoint)
-        def manager = create([endpoint      : endpoint,
-                              clock         : clock,
-                              margin        : Duration.ofSeconds(Long.MAX_VALUE),
-                              safetyMargin  : Duration.ofSeconds(Long.MAX_VALUE - 1)])
+        def manager = create([endpoint    : endpoint,
+                              clock       : clock,
+                              margin      : Duration.ofSeconds(Long.MAX_VALUE),
+                              safetyMargin: Duration.ofSeconds(Long.MAX_VALUE - 1)])
 
         when: "the first call issues a token"
         manager.getToken()
@@ -999,6 +1002,68 @@ class LineWorksTokenManagerSpec extends Specification {
         8       | _
     }
 
+    def "does not throw an earlier failure to a waiting caller after a later renewal succeeded (#description)"(
+            boolean seenFailure, Duration margin, Closure trigger, String description) {
+        given: "issue responses in order; a later failure only when the caller has not seen the last one"
+        def clock = new GateClock(new MutableClock(NOW))
+        def earlier = new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+        def later = new LineWorksAuthException(503, "temporarily_unavailable", "try again later")
+        def renewed = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+        def waiterToken = issued("at-3", "rt-3", NOW + Duration.ofHours(3))
+        def issues = [issued("at-1", null, NOW + Duration.ofHours(1)), earlier] + (seenFailure ? [] : [later]) + [renewed]
+        def refreshes = []
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    def next = issues.remove(0)
+                    if (next instanceof RuntimeException) throw next
+                    next
+                },
+                refresh: { String refreshToken, Set<String> requested ->
+                    refreshes << refreshToken
+                    waiterToken
+                }
+        ] as TokenEndpoint
+        def manager = create([endpoint: endpoint, clock: clock, margin: margin])
+        clock.lock = manager.@lock
+        def pool = Executors.newSingleThreadExecutor()
+
+        when: "a token without a refresh token expires and its reissue fails"
+        manager.getToken()
+        clock.delegate.instant = NOW + Duration.ofHours(1)
+        assert failureOf { manager.getToken() }.is(earlier)
+
+        and: "a caller reads the last failure and stops right before it waits for the lock"
+        def waiter = pool.submit({
+            clock.gated = Thread.currentThread()
+            manager.getToken()
+        } as Callable)
+        assert clock.parked.await(5, TimeUnit.SECONDS)
+
+        and: "meanwhile another renewal fails (unless the caller has seen the last failure) and the next one succeeds"
+        if (!seenFailure) assert failureOf { manager.getToken() }.is(later)
+        assert manager.getToken() == renewed.token()
+
+        and: "the new token stops being fresh, then the caller goes on"
+        trigger(manager, clock.delegate, renewed.token())
+        clock.resume.countDown()
+        def token = waiter.get(5, TimeUnit.SECONDS)
+
+        then: "it renews with the new refresh token instead of throwing a failure from before that success"
+        token == waiterToken.token()
+        refreshes == ["rt-2"]
+
+        cleanup:
+        clock.resume.countDown()
+        pool.shutdownNow()
+
+        where:
+        description                                | seenFailure | margin                | trigger
+        "invalidated"                              | false       | Duration.ofMinutes(5) | { m, c, t -> m.invalidate(t) }
+        "past the margin"                          | false       | Duration.ofMinutes(5) | { m, c, t -> c.instant = NOW + Duration.ofMinutes(116) }
+        "margin longer than a lifetime"            | false       | Duration.ofHours(2)   | { m, c, t -> }
+        "invalidated, caller had seen the failure" | true        | Duration.ofMinutes(5) | { m, c, t -> m.invalidate(t) }
+    }
+
     def "shares a failed first issue that is not a LineWorksAuthException as it is among #threads callers"(
             int threads) {
         given: "a programming error, such as a signing failure, rather than a token request failure"
@@ -1071,6 +1136,237 @@ class LineWorksTokenManagerSpec extends Specification {
         def renewed = manager.getToken()
 
         then: "tries again"
+        1 * endpoint.refresh("rt-1", _) >> second
+        renewed == second.token()
+    }
+
+    def "retries right away when the clock moved back after a failed renewal (#description)"(
+            Duration back, int refreshes, String description) {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+        def failed = NOW + Duration.ofMinutes(59)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, both the refresh and the reissue fail"
+        clock.instant = failed
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
+        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+
+        when: "the wall clock moves back, for example after an NTP correction"
+        clock.instant = failed - back
+        def token = manager.getToken()
+
+        then: "a negative elapsed time ends the retry interval instead of extending it"
+        refreshes * endpoint.refresh("rt-1", _) >> second
+        0 * endpoint.issue(_, _)
+        token == (refreshes == 1 ? second : first).token()
+
+        where:
+        back                   | refreshes | description
+        Duration.ofSeconds(1)  | 1         | "1 second back"
+        Duration.ofSeconds(30) | 1         | "30 seconds back"
+        Duration.ZERO          | 0         | "not moved: still within the interval"
+    }
+
+    def "judges the token age by elapsed time, not by the wall clock (#description)"(
+            Duration wall, int refreshes, String description) {
+        given: "a monotonic ticker that runs on while the wall clock jumps"
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + wall + Duration.ofHours(1))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "56 minutes pass, inside the margin, while the wall clock jumps"
+        nanos.set(Duration.ofMinutes(56).toNanos())
+        clock.instant = NOW + wall
+        def token = manager.getToken()
+
+        then: "the token is renewed because of its real age"
+        refreshes * endpoint.refresh("rt-1", _) >> second
+        0 * endpoint.issue(_, _)
+        token == second.token()
+
+        where:
+        wall                    | refreshes | description
+        Duration.ofMinutes(26)  | 1         | "moved back 30 minutes"
+        Duration.ofMinutes(-60) | 1         | "moved back past the issue time"
+        Duration.ofMinutes(56)  | 1         | "did not jump"
+    }
+
+    def "does not hand out a token past its real lifetime, however far the wall clock moved back"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "one hour passes, but the wall clock shows the issue time, and every renewal fails"
+        nanos.set(Duration.ofHours(1).toNanos())
+        manager.getToken()
+
+        then: "the expired token is not returned"
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
+        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        thrown(LineWorksAuthException)
+    }
+
+    def "renews early when the wall clock jumps forward, trusting the shorter remaining time"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(3))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "one minute passes while the wall clock jumps 56 minutes ahead"
+        nanos.set(Duration.ofMinutes(1).toNanos())
+        clock.instant = NOW + Duration.ofMinutes(56)
+        def token = manager.getToken()
+
+        then: "the wall clock leaves less time, so the token is renewed"
+        1 * endpoint.refresh("rt-1", _) >> second
+        token == second.token()
+    }
+
+    def "does not hand out an expired token after the machine slept (#description)"(
+            boolean renews, String description) {
+        given: "a ticker that stops during sleep, as System.nanoTime() does on macOS and Linux"
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(3))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the machine sleeps for two hours: the wall clock moves on, the ticker barely does"
+        nanos.set(Duration.ofSeconds(5).toNanos())
+        clock.instant = NOW + Duration.ofHours(2)
+        def token = null
+        def failure = null
+        try {
+            token = manager.getToken()
+        } catch (LineWorksAuthException e) {
+            failure = e
+        }
+
+        then: "the expired token is renewed, or the failure is thrown instead of returning it"
+        1 * endpoint.refresh("rt-1", _) >> {
+            if (renews) return second
+            throw new LineWorksAuthException(503, null, null)
+        }
+        (renews ? 0 : 1) * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        renews ? token == second.token() : failure != null
+
+        where:
+        renews | description
+        true   | "renewal succeeds"
+        false  | "every renewal fails"
+    }
+
+    def "counts the token lifetime from the request, even when the wall clock moves back during it"() {
+        given: "an endpoint whose request sees the wall clock move back an hour, as a slow NTP step could"
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        TokenEndpoint endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+
+        when: "the first call issues a token whose expiry counts from the request start"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> {
+            clock.instant = NOW - Duration.ofHours(1)
+            first
+        }
+
+        when: "56 real minutes later, inside the margin"
+        nanos.set(Duration.ofMinutes(56).toNanos())
+        clock.instant = NOW - Duration.ofMinutes(4)
+        def token = manager.getToken()
+
+        then: "the token is renewed, as its lifetime was one hour, not two"
+        1 * endpoint.refresh("rt-1", _) >> second
+        token == second.token()
+    }
+
+    def "measures the retry interval by elapsed time when the wall clock moves back"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+        def failed = Duration.ofMinutes(59)
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> first
+
+        when: "inside the margin, both the refresh and the reissue fail"
+        nanos.set(failed.toNanos())
+        clock.instant = NOW + failed
+        manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(503, null, null) }
+        1 * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+
+        when: "5 seconds pass while the wall clock moves back 30 seconds"
+        nanos.set((failed + Duration.ofSeconds(5)).toNanos())
+        clock.instant = NOW + failed - Duration.ofSeconds(30)
+        def kept = manager.getToken()
+
+        then: "still within the retry interval"
+        0 * endpoint._
+        kept == first.token()
+
+        when: "10 seconds have passed"
+        nanos.set((failed + Duration.ofSeconds(10)).toNanos())
+        def renewed = manager.getToken()
+
+        then:
         1 * endpoint.refresh("rt-1", _) >> second
         renewed == second.token()
     }
@@ -1283,6 +1579,392 @@ class LineWorksTokenManagerSpec extends Specification {
         interruptKept
     }
 
+    def "logs the cached-token warning after releasing the lock, so a handler that calls getToken() does not renew again"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def issueCalls = new AtomicInteger()
+        def refreshCalls = new AtomicInteger()
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    if (issueCalls.incrementAndGet() == 1) return first
+                    throw new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+                },
+                refresh: { String refreshToken, Set<String> requested ->
+                    refreshCalls.incrementAndGet()
+                    throw new LineWorksAuthException(503, "temporarily_unavailable", "try again")
+                }
+        ] as TokenEndpoint
+        def manager = create([endpoint: endpoint, clock: clock])
+        def handler = new CallingHandler(manager)
+
+        when: "inside the margin, every renewal fails and the warning handler asks for a token"
+        manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(56)
+        JUL_LOGGER.addHandler(handler)
+        def token = manager.getToken()
+
+        then: "one refresh and one reissue; the handler runs outside the lock and gets the kept token"
+        token == first.token()
+        refreshCalls.get() == 1
+        issueCalls.get() == 2
+        handler.lockHeld == [false]
+        handler.results == [first.token()]
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+    }
+
+    def "logs the margin warning once after releasing the lock, even when its handler calls getToken()"() {
+        given: "a margin longer than the token lifetime, so each call renews"
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK, margin: Duration.ofHours(2)])
+        def handler = new CallingHandler(manager)
+        JUL_LOGGER.addHandler(handler)
+
+        when:
+        def token = manager.getToken()
+
+        then: "the handler's call gets the stored token without renewing while the messages are written"
+        1 * endpoint.issue(_, _) >> first
+        0 * endpoint._
+        token == first.token()
+        handler.lockHeld == [false]
+        handler.results == [first.token()]
+
+        and:
+        warnings.size() == 1
+        warnings[0].message.startsWith("Refresh margin")
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+    }
+
+    def "does not renew again when a log handler calls getToken() while the messages of a failed renewal are written"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def issueFailure = new LineWorksAuthException(400, "invalid_request", "client_id or client_secret is not valid.")
+        def handler = new CallingHandler(manager, Level.FINE)
+        def level = JUL_LOGGER.level
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "at the safety margin, the refresh and the reissue fail, and the DEBUG handler asks for a token"
+        JUL_LOGGER.level = Level.FINE
+        JUL_LOGGER.addHandler(handler)
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        manager.getToken()
+
+        then: "one refresh and one reissue; the caller gets the failure"
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(401, "unauthorized_client", "bad refresh token") }
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        def e = thrown(LineWorksAuthException)
+        e.is(issueFailure)
+
+        and: "the handler's call gets a copy of that failure instead of renewing"
+        handler.lockHeld == [false]
+        handler.results.size() == 1
+        with(handler.results[0] as LineWorksAuthException) {
+            cause.is(issueFailure)
+            status == 400
+            error == "invalid_request"
+        }
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+        JUL_LOGGER.level = level
+    }
+
+    def "gives a log handler the failure of the renewal being logged, not an earlier one"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def earlier = new LineWorksAuthException(400, "invalid_request", "client_id or client_secret is not valid.")
+        def interrupted = new LineWorksAuthException("Token request was interrupted", new InterruptedException())
+        def handler = new CallingHandler(manager, Level.FINE)
+        def level = JUL_LOGGER.level
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "at the safety margin, the refresh and the reissue fail: the last failure is stored"
+        JUL_LOGGER.level = Level.FINE
+        JUL_LOGGER.addHandler(handler)
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        failureOf { manager.getToken() }
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(401, "unauthorized_client", "bad") }
+        1 * endpoint.issue(_, _) >> { throw earlier }
+
+        when: "the next refresh fails and its reissue is interrupted, which is not stored as the last failure"
+        def thrownByCall = failureOf { manager.getToken() }
+        def interruptKept = Thread.interrupted()
+
+        then: "the handler of this call gets a copy of the interrupt, not of the earlier failure"
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(401, "unauthorized_client", "bad") }
+        1 * endpoint.issue(_, _) >> {
+            Thread.currentThread().interrupt()
+            throw interrupted
+        }
+        thrownByCall.is(interrupted)
+        interruptKept
+        handler.results.size() == 2
+        (handler.results[1] as LineWorksAuthException).cause.is(interrupted)
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+        JUL_LOGGER.level = level
+        Thread.interrupted()
+    }
+
+    def "warns after releasing the lock when the granted scopes differ from the #basis ones"(
+            String basis, Set<String> firstScopes, Set<String> secondScopes, String expected) {
+        given:
+        def clock = new MutableClock(NOW)
+        def first = new IssuedToken(new AccessToken("at-1", firstScopes, NOW + Duration.ofHours(1)), "rt-1")
+        def second = new IssuedToken(new AccessToken("at-2", secondScopes, NOW + Duration.ofHours(2)), "rt-2")
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, scopes: ["bot", "user.read"] as Set])
+        def handler = new CallingHandler(manager)
+        JUL_LOGGER.addHandler(handler)
+
+        when: "a token is issued, then refreshed inside the margin"
+        manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(56)
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, ["bot", "user.read"] as Set) >> first
+        1 * endpoint.refresh("rt-1", firstScopes) >> second
+        0 * endpoint._
+
+        and: "one warning with counts only, logged outside the lock; the handler gets the cached token"
+        warnings.collect { new SimpleFormatter().formatMessage(it) } == [expected]
+        handler.lockHeld == [false]
+        handler.results.every { it instanceof AccessToken }
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+
+        where:
+        basis                | firstScopes                       | secondScopes             | expected
+        "requested"          | ["bot"] as Set                    | ["bot"] as Set           | "Granted scopes differ from requested scopes (1 granted, 2 requested)"
+        "previously granted" | ["bot", "user.read"] as Set       | ["bot"] as Set           | "Granted scopes differ from previously granted scopes (1 granted, 2 previously granted)"
+    }
+
+    def "never logs scope values, even a token a response repeated as a scope"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def firstScopes = ["bot", "at-1-secret", "client-secret"] as Set
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+
+        when:
+        manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(56)
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> new IssuedToken(new AccessToken("at-1-secret", firstScopes, NOW + Duration.ofHours(1)), "rt-1")
+        1 * endpoint.refresh("rt-1", firstScopes) >> new IssuedToken(
+                new AccessToken("at-2", ["bot", "user.read"] as Set, NOW + Duration.ofHours(2)), "rt-2")
+
+        and: "both warnings give counts only"
+        def messages = warnings.collect { new SimpleFormatter().formatMessage(it) }
+        messages == ["Granted scopes differ from requested scopes (3 granted, 1 requested)",
+                     "Granted scopes differ from previously granted scopes (2 granted, 3 previously granted)"]
+        messages.every { !it.contains("secret") }
+    }
+
+    def "does not warn when the granted scopes match the requested ones in a different order"() {
+        given:
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK, scopes: ["bot", "user.read"] as LinkedHashSet])
+
+        when:
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> new IssuedToken(
+                new AccessToken("at-1", ["user.read", "bot"] as LinkedHashSet, NOW + Duration.ofHours(1)), "rt-1")
+        warnings.isEmpty()
+    }
+
+    def "returns the renewed token and logs the rest when a log handler throws"() {
+        given: "a renewal that logs two warnings, and a handler that throws on the first"
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK, margin: Duration.ofHours(2),
+                              scopes  : ["bot", "user.read"] as Set])
+        def renewed = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def published = []
+        def handler = new ThrowingHandler(published)
+        JUL_LOGGER.addHandler(handler)
+
+        when:
+        def token = manager.getToken()
+
+        then: "the handler's failure does not replace the token, and the second warning is still logged"
+        1 * endpoint.issue(_, _) >> renewed
+        token == renewed.token()
+        published.size() == 2
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+    }
+
+    def "throws the renewal failure unchanged when a log handler throws"() {
+        given: "a refresh that fails and logs at DEBUG, then a reissue that fails too"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def refreshFailure = new LineWorksAuthException(401, "unauthorized_client", "bad refresh token")
+        def issueFailure = new LineWorksAuthException(400, "invalid_request", "client_id or client_secret is not valid.")
+        def published = []
+        def handler = new ThrowingHandler(published)
+        def level = JUL_LOGGER.level
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "at the safety margin, every renewal fails while the handler throws"
+        JUL_LOGGER.level = Level.FINE
+        JUL_LOGGER.addHandler(handler)
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        manager.getToken()
+
+        then: "the caller gets the renewal failure; the handler's exception is not attached to that shared object"
+        1 * endpoint.refresh("rt-1", _) >> { throw refreshFailure }
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        def e = thrown(LineWorksAuthException)
+        e.is(issueFailure)
+        published.size() == 1
+        e.suppressed as List == [refreshFailure]
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+        JUL_LOGGER.level = level
+    }
+
+    def "does not renew again when getToken() is called on the renewing thread (#description)"(
+            boolean cached, Closure check, String description) {
+        given: "an endpoint that calls getToken() from inside its request, as a synchronous log handler might"
+        def clock = new MutableClock(NOW)
+        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(2))
+        def requests = new AtomicInteger()
+        def nested = []
+        LineWorksTokenManager manager
+        Closure callBack = {
+            // Cut the recursion the unguarded code runs into, so a failing run ends quickly.
+            if (requests.incrementAndGet() > 3) throw new IllegalStateException("recursed")
+            try {
+                nested << manager.getToken()
+            } catch (RuntimeException e) {
+                nested << e
+            }
+        }
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    if (!cached) callBack()
+                    first
+                },
+                refresh: { String refreshToken, Set<String> requested ->
+                    callBack()
+                    second
+                }
+        ] as TokenEndpoint
+        manager = create([endpoint: endpoint, clock: clock])
+
+        when:
+        if (cached) {
+            manager.getToken()
+            clock.instant = NOW + Duration.ofMinutes(56)
+        }
+        def token = manager.getToken()
+
+        then: "one request; the nested call does not send another"
+        token == (cached ? second : first).token()
+        requests.get() == 1
+        nested.size() == 1
+        check(nested[0], first.token())
+
+        where:
+        description                                  | cached | check
+        "returns the usable cached token"            | true   | { result, cachedToken -> result == cachedToken }
+        "throws when there is no usable cached token" | false  | { result, cachedToken ->
+            result instanceof IllegalStateException
+                    && result.message == "getToken() was called while this thread renews the token or logs about it," +
+                    " for example from a log handler, and there is no usable cached token"
+        }
+    }
+
+    /** A log handler that records each record and throws on the first one, like a broken bot forwarder. */
+    static class ThrowingHandler extends Handler {
+        final List<LogRecord> published
+
+        ThrowingHandler(List<LogRecord> published) {
+            this.published = published
+        }
+
+        @Override
+        void publish(LogRecord record) {
+            published << record
+            if (published.size() == 1) throw new IllegalStateException("handler failed")
+        }
+
+        @Override
+        void flush() {}
+
+        @Override
+        void close() {}
+    }
+
+    /** A log handler that calls getToken() on each WARNING, like one that forwards warnings to a bot. */
+    static class CallingHandler extends Handler {
+        final LineWorksTokenManager manager
+        final Level level
+        final List<Boolean> lockHeld = []
+        final List results = []
+
+        CallingHandler(LineWorksTokenManager manager, Level level = Level.WARNING) {
+            this.manager = manager
+            this.level = level
+        }
+
+        @Override
+        void publish(LogRecord record) {
+            // Cut the recursion the old code runs into, so a failing run ends quickly.
+            if (record.level != level || lockHeld.size() >= 3) return
+            lockHeld << manager.@lock.heldByCurrentThread
+            try {
+                results << manager.getToken()
+            } catch (RuntimeException e) {
+                results << e
+            }
+        }
+
+        @Override
+        void flush() {}
+
+        @Override
+        void close() {}
+    }
+
     /** Waits until {@code count} threads are queued on the manager's lock, up to 5 seconds. */
     static void awaitQueued(LineWorksTokenManager manager, int count) {
         def deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
@@ -1322,6 +2004,56 @@ class LineWorksTokenManagerSpec extends Specification {
         }
     }
 
+    /**
+     * A clock that stops the {@code gated} thread once, inside the manager's {@code isUsable} check made before it
+     * takes the lock: the point after {@code getToken()} has read the last failure and before it waits for the lock.
+     */
+    static class GateClock extends Clock {
+        final MutableClock delegate
+        final CountDownLatch parked = new CountDownLatch(1)
+        final CountDownLatch resume = new CountDownLatch(1)
+        volatile Thread gated
+        volatile ReentrantLock lock
+
+        GateClock(MutableClock delegate) {
+            this.delegate = delegate
+        }
+
+        @Override
+        Instant instant() {
+            if (Thread.currentThread().is(gated) && parked.count > 0 && !lock.heldByCurrentThread && inIsUsable()) {
+                parked.countDown()
+                assert resume.await(5, TimeUnit.SECONDS)
+            }
+            delegate.instant()
+        }
+
+        private static boolean inIsUsable() {
+            Thread.currentThread().stackTrace.any {
+                it.className == LineWorksTokenManager.name && it.methodName == "isUsable"
+            }
+        }
+
+        @Override
+        ZoneId getZone() {
+            delegate.zone
+        }
+
+        @Override
+        Clock withZone(ZoneId zone) {
+            throw new UnsupportedOperationException()
+        }
+    }
+
+    static Throwable failureOf(Closure call) {
+        try {
+            call()
+        } catch (Throwable e) {
+            return e
+        }
+        throw new AssertionError("expected a failure")
+    }
+
     static boolean isJwt(String value) {
         value.split(/\./).length == 3
     }
@@ -1342,6 +2074,7 @@ class LineWorksTokenManagerSpec extends Specification {
         if (overrides.containsKey('connectTimeout')) builder.connectTimeout(overrides.connectTimeout)
         if (overrides.containsKey('requestTimeout')) builder.requestTimeout(overrides.requestTimeout)
         if (overrides.containsKey('clock')) builder.clock(overrides.clock)
+        if (overrides.containsKey('ticker')) builder.ticker(overrides.ticker)
         if (overrides.containsKey('httpClient')) builder.httpClient(overrides.httpClient)
         builder.build()
     }

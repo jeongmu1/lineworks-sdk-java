@@ -6,9 +6,12 @@ import java.net.http.HttpClient;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 
 /**
  * Obtains, caches and renews LINE WORKS access tokens with service account (JWT) authentication.
@@ -32,6 +35,13 @@ import java.util.concurrent.locks.ReentrantLock;
  * {@link LineWorksAuthException} with the same status and error, caused by that failure, without sending another
  * request, and the next call tries again. A renewal that ends because its thread was interrupted is not shared: the
  * callers waiting for it renew on their own.
+ *
+ * <p>Messages about a renewal are logged through {@link System.Logger} after it ends and the lock is released, so a
+ * log handler may call {@link #getToken()}, for example to send a warning through a bot. A runtime exception from a
+ * log handler is dropped and does not change the result; an {@link Error} propagates. A {@code getToken()} call made
+ * on the renewing thread, while the renewal runs or its messages are logged, does not renew again: it gets the cached
+ * token if it is outside the safety margin; otherwise, once the renewal has failed, a {@link LineWorksAuthException}
+ * like the one waiting callers get, and an {@link IllegalStateException} if there is no such failure.
  *
  * <p>Create one instance per app and share it. Do not share its refresh token with other instances or servers: with
  * Refresh Token Rotation off, each refresh revokes the access token previously refreshed from the same refresh token.
@@ -59,12 +69,22 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     private boolean marginWarned;
 
-    // When every renewal last failed and the cached token was kept; null if renewal may be tried now. Read and
-    // written only under lock.
-    private Instant failedAt;
+    // Log calls made while renewing, run by getToken() after it releases the lock: a handler that calls getToken()
+    // then sees the stored outcome instead of renewing again. Used only under lock.
+    private final List<Runnable> pendingLogs = new ArrayList<>();
 
-    // The latest renewal failure; written only under lock. Each failure is a new exception, so a different reference
-    // after waiting for the lock means a renewal failed meanwhile. Volatile because getToken() reads it before waiting.
+    // Set while this thread runs the collected log calls, to the outcome of the call being logged. A getToken() from
+    // a log handler then does not renew: with no usable token, a renewal that fails again would log again and recurse
+    // until the stack overflows.
+    private final ThreadLocal<Logging> logging = new ThreadLocal<>();
+
+    // The ticker value when every renewal last failed and the cached token was kept; null if renewal may be tried
+    // now. Read and written only under lock.
+    private Long failedAt;
+
+    // The failure of the latest renewal, or null once a renewal succeeds; written only under lock. Each failure is a
+    // new exception, so a different non-null reference after waiting for the lock means a renewal failed meanwhile
+    // and none succeeded since. Volatile because getToken() reads it before waiting.
     @SuppressWarnings("java:S3077")
     private volatile RuntimeException lastFailure;
 
@@ -75,33 +95,34 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     private final Duration safetyMargin;
     private final Duration retryInterval;
     private final Clock clock;
+    // Monotonic nanoseconds, such as System.nanoTime(). A token's remaining time is the shorter of the two counts,
+    // by this ticker and by the wall clock against expiresAt: a wall clock moved back cannot stretch a token past its
+    // lifetime, and a ticker that stopped while the machine slept cannot either. The retry interval uses the ticker.
+    private final LongSupplier ticker;
 
+    // Takes the builder instead of one parameter per setting; the values are checked here, not in the builder.
     private LineWorksTokenManager(
-            final JwtSigner jwtSigner,
-            final TokenEndpoint endpoint,
-            final Set<String> scopes,
-            final Duration margin,
-            final Duration safetyMargin,
-            final Duration retryInterval,
-            final Clock clock) {
+            final Builder builder, final JwtSigner jwtSigner, final TokenEndpoint endpoint, final LongSupplier ticker) {
         Objects.requireNonNull(jwtSigner, "jwtSigner must not be null");
         Objects.requireNonNull(endpoint, "endpoint must not be null");
-        Objects.requireNonNull(clock, "clock must not be null");
-        Checks.requirePositive(margin, "margin");
-        Checks.requirePositive(safetyMargin, "safetyMargin");
-        Checks.requirePositive(retryInterval, "retryInterval");
-        Set<String> normalizedScopes = Checks.normalizeScopes(scopes);
-        if (margin.compareTo(safetyMargin) <= 0) {
+        Objects.requireNonNull(builder.clock, "clock must not be null");
+        Objects.requireNonNull(ticker, "ticker must not be null");
+        Checks.requirePositive(builder.margin, "margin");
+        Checks.requirePositive(builder.safetyMargin, "safetyMargin");
+        Checks.requirePositive(builder.retryInterval, "retryInterval");
+        Set<String> normalizedScopes = Checks.normalizeScopes(builder.scopes);
+        if (builder.margin.compareTo(builder.safetyMargin) <= 0) {
             throw new IllegalArgumentException("margin must be greater than safetyMargin");
         }
 
         this.jwtSigner = jwtSigner;
         this.endpoint = endpoint;
         this.scopes = normalizedScopes;
-        this.margin = margin;
-        this.safetyMargin = safetyMargin;
-        this.retryInterval = retryInterval;
-        this.clock = clock;
+        this.margin = builder.margin;
+        this.safetyMargin = builder.safetyMargin;
+        this.retryInterval = builder.retryInterval;
+        this.clock = builder.clock;
+        this.ticker = ticker;
     }
 
     /**
@@ -116,10 +137,18 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         return new Builder(credentials, scopes);
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * @throws IllegalStateException if called on a thread that is renewing the token or logging about it, for example
+     *     from a log handler, when there is no usable cached token and that renewal has not failed
+     */
     @Override
     public AccessToken getToken() {
         TokenState current = state;
         if (isFresh(current)) return current.issued().token();
+        // A call back on the renewing thread, such as from the endpoint, would otherwise renew again from scratch.
+        if (lock.isHeldByCurrentThread() || logging.get() != null) return reentered(current);
         // Read before waiting: a failure stored after this point ended a renewal this call waited for.
         RuntimeException failureSeen = lastFailure;
 
@@ -128,43 +157,118 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         } else {
             lock.lock();
         }
+        RuntimeException thrown = null;
         try {
-            TokenState latest = state;
-            if (isFresh(latest)) return latest.issued().token();
-            // Share the failure instead of sending the same request again: during an outage, each waiting caller
-            // would otherwise retry in turn, and the last one would wait for all of them.
-            RuntimeException failure = lastFailure;
-            if (failure != failureSeen) throw shared(failure);
-            // After a failed renewal, keep the usable cached token instead of hitting the endpoint on every call.
-            if (failedAt != null && isUsable(latest) && isWithinRetryInterval()) {
-                return latest.issued().token();
-            }
-
-            IssuedToken previous = latest == null ? null : latest.issued();
-            IssuedToken renewed;
-            try {
-                renewed = renew(previous);
-            } catch (RuntimeException e) {
-                // An interrupt stops only this caller; callers waiting for it renew on their own.
-                if (!Thread.currentThread().isInterrupted()) lastFailure = e;
-                throw e;
-            }
-            // renew() hands back the cached token when every renewal failed; nothing new to store or check.
-            if (renewed == previous) {
-                // An interrupt says nothing about the endpoint, so it does not delay the next caller.
-                if (!Thread.currentThread().isInterrupted()) {
-                    failedAt = clock.instant();
-                }
-                return previous.token();
-            }
-
-            warnIfMarginTooLong(renewed.token());
-            failedAt = null;
-            state = new TokenState(renewed, false);
-            return renewed.token();
+            return renewLocked(failureSeen);
+        } catch (RuntimeException e) {
+            thrown = e;
+            throw e;
         } finally {
+            List<Runnable> logs = takePendingLogs();
             lock.unlock();
+            log(logs, thrown);
         }
+    }
+
+    /**
+     * Runs the collected log calls. A log handler's runtime exception must not change what {@code getToken()} returns
+     * or throws, nor stop the remaining messages, so it is dropped, as a {@link java.util.logging.ErrorManager} would.
+     * It is not attached to {@code thrown}: that exception is shared with the callers that waited for this renewal.
+     *
+     * @param thrown what this call throws, or {@code null} if it returns a token
+     */
+    private void log(final List<Runnable> logs, final RuntimeException thrown) {
+        if (logs.isEmpty()) return;
+        logging.set(new Logging(thrown));
+        try {
+            for (Runnable log : logs) {
+                runIgnoringFailure(log);
+            }
+        } finally {
+            logging.remove();
+        }
+    }
+
+    private static void runIgnoringFailure(final Runnable log) {
+        try {
+            log.run();
+        } catch (RuntimeException ignored) {
+            // A broken log handler must not change the outcome of getToken().
+        }
+    }
+
+    /**
+     * Answers a getToken() call made while this thread renews or logs about a renewal, without renewing. While logging,
+     * a copy of what the logged call throws, if anything, is thrown: lastFailure may be older, for example after an
+     * interrupt, or newer, from another thread.
+     */
+    private AccessToken reentered(final TokenState current) {
+        if (isUsable(current)) return current.issued().token();
+        Logging context = lock.isHeldByCurrentThread() ? null : logging.get();
+        if (context != null && context.thrown() != null) throw shared(context.thrown());
+        throw new IllegalStateException("getToken() was called while this thread renews the token or logs about it,"
+                + " for example from a log handler, and there is no usable cached token");
+    }
+
+    // Called only while holding the lock.
+    private List<Runnable> takePendingLogs() {
+        if (pendingLogs.isEmpty()) return List.of();
+        List<Runnable> logs = List.copyOf(pendingLogs);
+        pendingLogs.clear();
+        return logs;
+    }
+
+    // Called only while holding the lock.
+    private AccessToken renewLocked(final RuntimeException failureSeen) {
+        TokenState latest = state;
+        if (isFresh(latest)) return latest.issued().token();
+        // Share the failure instead of sending the same request again: during an outage, each waiting caller
+        // would otherwise retry in turn, and the last one would wait for all of them.
+        RuntimeException failure = lastFailure;
+        if (failure != null && failure != failureSeen) throw shared(failure);
+        // After a failed renewal, keep the usable cached token instead of hitting the endpoint on every call.
+        if (failedAt != null && isUsable(latest) && isWithinRetryInterval()) {
+            return latest.issued().token();
+        }
+
+        IssuedToken previous = latest == null ? null : latest.issued();
+        // Read both clocks before the request: the endpoint counts expiresAt from the request start, so a wall clock
+        // that moves back while the request runs cannot lengthen the stored lifetime.
+        long requestTicker = ticker.getAsLong();
+        Instant requestWall = clock.instant();
+        IssuedToken renewed = renewOrRecordFailure(previous);
+        // renew() hands back the cached token when every renewal failed; nothing new to store or check.
+        if (renewed == previous) return keepAfterFailure(previous);
+        return storeRenewed(renewed, requestTicker, requestWall);
+    }
+
+    // Called only while holding the lock. Records the failure for the callers waiting for this renewal.
+    private IssuedToken renewOrRecordFailure(final IssuedToken previous) {
+        try {
+            return renew(previous);
+        } catch (RuntimeException e) {
+            // An interrupt stops only this caller; callers waiting for it renew on their own.
+            if (!Thread.currentThread().isInterrupted()) lastFailure = e;
+            throw e;
+        }
+    }
+
+    // Called only while holding the lock, after every renewal failed and renew() kept the cached token.
+    private AccessToken keepAfterFailure(final IssuedToken previous) {
+        // An interrupt says nothing about the endpoint, so it does not delay the next caller.
+        if (!Thread.currentThread().isInterrupted()) failedAt = ticker.getAsLong();
+        return previous.token();
+    }
+
+    // Called only while holding the lock.
+    private AccessToken storeRenewed(final IssuedToken renewed, final long requestTicker, final Instant requestWall) {
+        // The time spent on the request counts as already elapsed, which errs toward renewing early.
+        Duration lifetime = Duration.between(requestWall, renewed.token().expiresAt());
+        warnIfMarginTooLong(lifetime);
+        failedAt = null;
+        lastFailure = null;
+        state = new TokenState(renewed, false, requestTicker, lifetime);
+        return renewed.token();
     }
 
     @Override
@@ -178,7 +282,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
                     || !current.issued().token().equals(rejectedToken)) return;
 
             // Drop only the access token; the refresh token stays valid and is used for the next renewal.
-            state = new TokenState(current.issued(), true);
+            state = current.asInvalidated();
         } finally {
             lock.unlock();
         }
@@ -201,44 +305,45 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         return hasMoreThan(s, margin);
     }
 
-    // Compares the elapsed time instead of adding the interval to the clock, which overflows for huge intervals.
+    // Compares the elapsed time instead of adding the interval to a point in time, which overflows for huge
+    // intervals. A negative elapsed time, possible only with a ticker taken from a clock that moved back, ends the
+    // interval instead of extending it.
     private boolean isWithinRetryInterval() {
-        return Duration.between(failedAt, clock.instant()).compareTo(retryInterval) < 0;
+        Duration elapsed = Duration.ofNanos(ticker.getAsLong() - failedAt);
+        return !elapsed.isNegative() && elapsed.compareTo(retryInterval) < 0;
     }
 
     private boolean isUsable(TokenState s) {
         return hasMoreThan(s, safetyMargin);
     }
 
-    // Compares the remaining lifetime instead of adding the margin to the clock, which overflows for huge margins.
+    // Compares the remaining lifetime instead of adding the margin to a point in time, which overflows for huge
+    // margins.
     private boolean hasMoreThan(TokenState s, Duration lead) {
         return s != null
                 && !s.invalidated()
-                && Duration.between(clock.instant(), s.issued().token().expiresAt())
-                                .compareTo(lead)
-                        > 0;
+                && s.remaining(ticker.getAsLong(), clock.instant()).compareTo(lead) > 0;
     }
 
     // Called only while holding the lock.
-    private void warnIfMarginTooLong(AccessToken token) {
+    private void warnIfMarginTooLong(Duration lifetime) {
         if (marginWarned) return;
 
-        Duration lifetime = Duration.between(clock.instant(), token.expiresAt());
         if (margin.compareTo(lifetime) >= 0) {
-            LOGGER.log(
+            marginWarned = true;
+            pendingLogs.add(() -> LOGGER.log(
                     Level.WARNING,
                     "Refresh margin {0} is not shorter than the token lifetime {1}; the token will be renewed on every"
                             + " call",
                     margin,
-                    lifetime);
-            marginWarned = true;
+                    lifetime));
         }
     }
 
     // Called only while holding the lock. Does not store the result; the caller does.
     private IssuedToken renew(final IssuedToken previous) {
         if (previous == null) {
-            return endpoint.issue(jwtSigner.sign(), scopes);
+            return issue();
         }
         if (previous.refreshToken() == null) {
             return reissueOrKeep(previous, null);
@@ -246,8 +351,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
         try {
             // The refresh request sends no scope, so the server keeps the earlier grant, which may be narrower.
-            IssuedToken refreshed =
-                    endpoint.refresh(previous.refreshToken(), previous.token().scopes());
+            Set<String> granted = previous.token().scopes();
+            IssuedToken refreshed = warnIfScopesDiffer(
+                    endpoint.refresh(previous.refreshToken(), granted), granted, "previously granted");
             if (refreshed.refreshToken() != null) return refreshed;
             // Without rotation the server omits refresh_token; keep using the previous one.
             return new IssuedToken(refreshed.token(), previous.refreshToken());
@@ -256,7 +362,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             if (Thread.currentThread().isInterrupted()) {
                 return keepOrThrow(previous, refreshingException, "Token refresh was interrupted");
             }
-            LOGGER.log(Level.DEBUG, "Token refresh failed; issuing a new token with a JWT", refreshingException);
+            pendingLogs.add(() -> LOGGER.log(
+                    Level.DEBUG, "Token refresh failed; issuing a new token with a JWT", refreshingException));
             return reissueOrKeep(previous, refreshingException);
         }
     }
@@ -268,7 +375,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      */
     private IssuedToken reissueOrKeep(final IssuedToken previous, final LineWorksAuthException refreshingException) {
         try {
-            return endpoint.issue(jwtSigner.sign(), scopes);
+            return issue();
         } catch (LineWorksAuthException issuingException) {
             if (refreshingException != null) issuingException.addSuppressed(refreshingException);
             String failed =
@@ -284,25 +391,68 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      */
     private IssuedToken keepOrThrow(
             final IssuedToken previous, final LineWorksAuthException failure, final String what) {
-        // Recheck against the current clock: the failed requests may have used up the safety margin.
+        // Recheck against the current time: the failed requests may have used up the safety margin.
         // The lock is held, so state still holds the token passed in as previous.
         if (!isUsable(state)) throw failure;
 
-        LOGGER.log(
+        pendingLogs.add(() -> LOGGER.log(
                 Level.WARNING,
                 () -> what + "; returning the cached token that expires at "
                         + previous.token().expiresAt(),
-                failure);
+                failure));
         return previous;
     }
 
+    // Called only while holding the lock.
+    private IssuedToken issue() {
+        return warnIfScopesDiffer(endpoint.issue(jwtSigner.sign(), scopes), scopes, "requested");
+    }
+
     /**
-     * The cached token and whether its access token was rejected by the API.
+     * Keeps the server's scopes, but warns when they differ from the expected ones. The warning gives only the
+     * counts: scope values come from the server, earlier ones included, and may repeat a secret or a token. Called
+     * only while holding the lock.
+     */
+    private IssuedToken warnIfScopesDiffer(final IssuedToken issued, final Set<String> expected, final String basis) {
+        Set<String> granted = issued.token().scopes();
+        if (!granted.equals(expected)) {
+            pendingLogs.add(() -> LOGGER.log(
+                    Level.WARNING,
+                    "Granted scopes differ from {0} scopes ({1} granted, {2} {0})",
+                    basis,
+                    granted.size(),
+                    expected.size()));
+        }
+        return issued;
+    }
+
+    /**
+     * The cached token, whether its access token was rejected by the API, and how long it had left when stored.
      *
      * @param issued the last issued token; its refresh token stays usable after invalidation
      * @param invalidated whether {@link #invalidate(AccessToken)} rejected the access token
+     * @param requestedAt the ticker value when the request for the token started
+     * @param lifetime the time from the start of that request to {@code expiresAt}
      */
-    private record TokenState(IssuedToken issued, boolean invalidated) {}
+    /** The outcome of the getToken() call whose messages this thread is logging. */
+    private record Logging(RuntimeException thrown) {}
+
+    private record TokenState(IssuedToken issued, boolean invalidated, long requestedAt, Duration lifetime) {
+
+        /**
+         * The time left: the shorter of the lifetime minus the ticks since {@code requestedAt}, and the time from
+         * {@code wallNow} to {@code expiresAt}. Trusting the shorter one errs only toward renewing early.
+         */
+        Duration remaining(final long tickerNow, final Instant wallNow) {
+            Duration byTicker = lifetime.minus(Duration.ofNanos(tickerNow - requestedAt));
+            Duration byWall = Duration.between(wallNow, issued.token().expiresAt());
+            return byTicker.compareTo(byWall) <= 0 ? byTicker : byWall;
+        }
+
+        TokenState asInvalidated() {
+            return new TokenState(issued, true, requestedAt, lifetime);
+        }
+    }
 
     /** Builder for {@link LineWorksTokenManager}. */
     public static final class Builder {
@@ -321,6 +471,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         private boolean httpClientSet;
         private Duration requestTimeout = HttpTokenEndpoint.DEFAULT_REQUEST_TIMEOUT;
         private Clock clock = Clock.systemUTC();
+        private boolean clockSet;
+        private LongSupplier ticker;
 
         private Builder(final ServiceAccountCredentials credentials, final Set<String> scopes) {
             this.credentials = credentials;
@@ -432,8 +584,16 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             return this;
         }
 
+        /** Replaces the wall clock. Unless {@link #ticker(LongSupplier)} is also called, it drives the ticker too. */
         Builder clock(final Clock clock) {
             this.clock = clock;
+            this.clockSet = true;
+            return this;
+        }
+
+        /** Replaces the monotonic nanosecond source, {@link System#nanoTime()} by default. */
+        Builder ticker(final LongSupplier ticker) {
+            this.ticker = ticker;
             return this;
         }
 
@@ -459,7 +619,16 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         public LineWorksTokenManager build() {
             JwtSigner jwtSigner = new JwtSigner(credentials, clock);
             TokenEndpoint resolved = endpoint != null ? endpoint : createEndpoint();
-            return new LineWorksTokenManager(jwtSigner, resolved, scopes, margin, safetyMargin, retryInterval, clock);
+            return new LineWorksTokenManager(this, jwtSigner, resolved, resolveTicker());
+        }
+
+        private LongSupplier resolveTicker() {
+            if (ticker != null) return ticker;
+            if (!clockSet || clock == null) return System::nanoTime;
+            // A test clock moves time by hand; count the ticker from it so both stay in step.
+            Clock source = clock;
+            Instant base = source.instant();
+            return () -> Duration.between(base, source.instant()).toNanos();
         }
 
         private TokenEndpoint createEndpoint() {
