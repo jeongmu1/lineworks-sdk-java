@@ -2934,6 +2934,195 @@ class LineWorksTokenManagerSpec extends Specification {
         JUL_LOGGER.removeHandler(handler)
     }
 
+    def "backs off #gaps between renewals while each token comes back with #description, and returns it meanwhile"(
+            Duration life, List<Long> gaps, String description) {
+        given: "an endpoint whose every token lives no longer than the 30-second safety margin"
+        def clock = new MutableClock(NOW)
+        def requests = []
+        def count = 0
+        def next = {
+            requests << clock.instant()
+            count++
+            issued("at-$count", "rt-$count", clock.instant() + life)
+        }
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested -> next() },
+                refresh: { String refreshToken, Set<String> requested -> next() }
+        ] as TokenEndpoint
+        def manager = create([endpoint: endpoint, clock: clock])
+
+        when: "a caller asks for a token every 100 ms for 20 seconds"
+        def outcomes = []
+        for (def at = NOW; at < NOW + Duration.ofSeconds(20); at += Duration.ofMillis(100)) {
+            clock.instant = at
+            outcomes << outcomeOf { manager.getToken() }
+        }
+
+        then: "requests only when the delay has passed, doubling from retryInterval"
+        (1..<requests.size()).collect { Duration.between(requests[it - 1], requests[it]).seconds } == gaps
+
+        and: "every call gets the latest token"
+        outcomes.every { it instanceof AccessToken }
+
+        where:
+        description                                        | life                   | gaps
+        "20 seconds"                                       | Duration.ofSeconds(20) | [1, 2, 4, 8]
+        "30 seconds, the safety margin"                    | Duration.ofSeconds(30) | [1, 2, 4, 8]
+    }
+
+    def "sends one request when a token that came back inside the safety margin expires during the delay"() {
+        given: "a 10-second retry interval and an endpoint whose tokens live 5 seconds"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, retryInterval: Duration.ofSeconds(10)])
+
+        when:
+        def first = manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofSeconds(5))
+        first.accessToken() == "at-1"
+
+        when: "inside the delay, before the token expires"
+        clock.instant = NOW + Duration.ofSeconds(4)
+        def kept = manager.getToken()
+
+        then: "the token, without a request"
+        0 * endpoint._
+        kept.accessToken() == "at-1"
+
+        when: "inside the delay, after the token expired"
+        clock.instant = NOW + Duration.ofSeconds(6)
+        def renewed = manager.getToken()
+        def again = manager.getToken()
+
+        then: "one request, and the next call gets its token"
+        1 * endpoint.refresh("rt-1", _) >> issued("at-2", "rt-2", NOW + Duration.ofSeconds(11))
+        0 * endpoint._
+        renewed.accessToken() == "at-2"
+        again.accessToken() == "at-2"
+    }
+
+    def "throws without a request during the delay after the endpoint returned a token that has already expired"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+
+        when: "the token expires at the moment it was requested"
+        def first = manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW)
+
+        when: "the calls during the delay"
+        clock.instant = NOW + Duration.ofMillis(500)
+        def next = failureOf { manager.getToken() }
+
+        then: "no request; a failure that says why"
+        0 * endpoint._
+        next instanceof LineWorksAuthException
+        next.status == 0
+        next.cause == null
+        next.message == "The token endpoint returned a token that expires within the safety margin PT30S; next" +
+                " renewal in PT0.5S"
+
+        when: "after the delay"
+        clock.instant = NOW + Duration.ofSeconds(1)
+        def renewed = manager.getToken()
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> issued("at-2", "rt-2", NOW + Duration.ofHours(1))
+        renewed.accessToken() == "at-2"
+        first.accessToken() == "at-1"
+    }
+
+    def "stops delaying once a token comes back with a normal lifetime"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+
+        when: "a short token, then after the delay a normal one"
+        manager.getToken()
+        clock.instant = NOW + Duration.ofSeconds(1)
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofSeconds(20))
+        1 * endpoint.refresh("rt-1", _) >> issued("at-2", "rt-2", NOW + Duration.ofSeconds(1) + Duration.ofHours(1))
+
+        when: "the normal token reaches its margin"
+        clock.instant = NOW + Duration.ofSeconds(1) + Duration.ofMinutes(56)
+        def renewed = manager.getToken()
+
+        then: "it is renewed at once"
+        1 * endpoint.refresh("rt-2", _) >> issued("at-3", "rt-3", clock.instant() + Duration.ofHours(1))
+        renewed.accessToken() == "at-3"
+    }
+
+    def "returns a short-lived token that has not expired when the renewal after its delay fails"() {
+        given: "a token that lives 20 seconds"
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofSeconds(20))
+        manager.getToken()
+
+        when: "after the delay, the refresh fails"
+        clock.instant = NOW + Duration.ofMillis(1500)
+        def kept = manager.getToken()
+
+        then: "the token, with 18.5 seconds left, instead of the failure"
+        1 * endpoint.refresh("rt-1", _) >> { throw unavailable() }
+        kept.accessToken() == "at-1"
+    }
+
+    def "returns a short-lived token that has not expired to a log handler that calls getToken()"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def handler = new CallingHandler(manager)
+        JUL_LOGGER.addHandler(handler)
+
+        when: "the first token lives 20 seconds, so its warning is logged"
+        def token = manager.getToken()
+
+        then: "the handler's call gets that token"
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofSeconds(20))
+        0 * endpoint._
+        token.accessToken() == "at-1"
+        !handler.results.empty
+        handler.results.every { it == token }
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+    }
+
+    def "warns once when a token comes back inside the safety margin"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def count = 0
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested -> issued("at-${++count}", "rt", clock.instant() + Duration.ofSeconds(20)) },
+                refresh: { String refreshToken, Set<String> requested -> issued("at-${++count}", "rt", clock.instant() + Duration.ofSeconds(20)) }
+        ] as TokenEndpoint
+        def manager = create([endpoint: endpoint, clock: clock])
+
+        when:
+        manager.getToken()
+        clock.instant = NOW + Duration.ofSeconds(1)
+        manager.getToken()
+
+        then:
+        count == 2
+        def shortLived = warnings.findAll { it.message.startsWith("The token endpoint returned a token") }
+        shortLived.size() == 1
+        new SimpleFormatter().formatMessage(shortLived[0]) == "The token endpoint returned a token that lives PT20S, not" +
+                " longer than the safety margin PT30S; renewals are delayed and the token is returned until it expires"
+    }
+
     def "logs the margin warning once after releasing the lock, even when its handler calls getToken()"() {
         given: "a margin longer than the token lifetime, so each call renews"
         def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
@@ -3363,6 +3552,15 @@ class LineWorksTokenManagerSpec extends Specification {
         @Override
         Clock withZone(ZoneId zone) {
             throw new UnsupportedOperationException()
+        }
+    }
+
+    /** What {@code call} returns, or what it throws. */
+    static Object outcomeOf(Closure call) {
+        try {
+            call()
+        } catch (Throwable t) {
+            t
         }
     }
 

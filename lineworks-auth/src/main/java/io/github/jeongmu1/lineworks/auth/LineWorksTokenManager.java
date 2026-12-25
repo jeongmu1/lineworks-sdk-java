@@ -93,6 +93,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
     private boolean marginWarned;
 
+    // Whether the warning for a token that came back inside the safety margin was logged. Used only under lock.
+    private boolean shortLifetimeWarned;
+
     // Log calls made while renewing, run by getToken() after it releases the lock: a handler that calls getToken()
     // then sees the stored outcome instead of renewing again. Used only under lock.
     private final List<Runnable> pendingLogs = new ArrayList<>();
@@ -399,7 +402,28 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
                             + invalidateWait,
                     null);
         }
-        if (failureWait != null) throw recent(failure, failureWait);
+        if (failureWait == null) return;
+        // A delay with no failure behind it follows a token that came back inside the safety margin.
+        if (failure == null) {
+            throw new LineWorksAuthException(
+                    "The token endpoint returned a token that expires within the safety margin " + safetyMargin
+                            + "; next renewal in " + failureWait,
+                    null);
+        }
+        throw recent(failure, failureWait);
+    }
+
+    /**
+     * Whether the token came back from the endpoint already inside the safety margin and has not expired yet.
+     * Such a token is returned until it expires: it is the newest one, and renewing on each call would not bring a
+     * longer one.
+     */
+    private boolean isShortLivedAndUnexpired(final TokenState s) {
+        return s != null && isShortLived(s.lifetime()) && hasMoreThan(s, Duration.ZERO);
+    }
+
+    private boolean isShortLived(final Duration lifetime) {
+        return lifetime.compareTo(safetyMargin) <= 0;
     }
 
     // Only the first invalidation in a row may use the early attempt: for later ones it would skip the invalidate
@@ -413,15 +437,27 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         // The time spent on the request counts as already elapsed, which errs toward renewing early.
         Duration lifetime = Duration.between(requestWall, renewed.token().expiresAt());
         warnIfMarginTooLong(lifetime);
-        backoff = null;
         lastFailure = null;
+        boolean shortLived = isShortLived(lifetime);
+        if (shortLived) {
+            // The token is not usable from the start, so the next call would renew again: delay that renewal as
+            // after a failure, doubling while tokens keep coming back like this.
+            warnIfShortLived(lifetime);
+            Duration previous = backoff == null ? null : backoff.delay();
+            backoff = new Backoff(
+                    nextDelay(previous, retryInterval, transientRetryCap), ticker.getAsLong(), clock.instant());
+        } else {
+            backoff = null;
+        }
         // A token replaced without invalidate() lived to its margin: the invalidations in a row end there.
         TokenState replaced = state;
         if (replaced == null || !replaced.invalidated()) {
             invalidations = 0;
             invalidateBackoff = null;
         }
-        state = new TokenState(renewed, false, requestTicker, lifetime, false);
+        // A token that had expired when it came back cannot use the early attempt: each one would bring the next.
+        boolean expired = lifetime.isNegative() || lifetime.isZero();
+        state = new TokenState(renewed, false, requestTicker, lifetime, shortLived && expired);
         return renewed.token();
     }
 
@@ -509,8 +545,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         return s != null && hasMoreThan(s, max(min(margin, s.lifetime().dividedBy(2)), safetyMargin));
     }
 
+    // A short-lived token stays usable until it expires: renewing would not bring a longer one.
     private boolean isUsable(TokenState s) {
-        return hasMoreThan(s, safetyMargin);
+        return hasMoreThan(s, safetyMargin) || isShortLivedAndUnexpired(s);
     }
 
     // Compares the remaining lifetime instead of adding the margin to a point in time, which overflows for huge
@@ -534,6 +571,18 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
                     margin,
                     lifetime));
         }
+    }
+
+    private void warnIfShortLived(final Duration lifetime) {
+        if (shortLifetimeWarned) return;
+
+        shortLifetimeWarned = true;
+        pendingLogs.add(() -> LOGGER.log(
+                Level.WARNING,
+                "The token endpoint returned a token that lives {0}, not longer than the safety margin {1}; renewals"
+                        + " are delayed and the token is returned until it expires",
+                lifetime,
+                safetyMargin));
     }
 
     // Called only while holding the lock. Does not store the result; the caller does.
@@ -786,8 +835,11 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * <p>For a token whose lifetime is less than twice this margin, half the lifetime is used instead, and a
          * warning is logged once, so a margin set for 24-hour tokens does not renew 1-hour tokens on every call. The
          * margin used is never shorter than the safety margin: with tokens that live less than twice the safety
-         * margin, callers wait for each renewal instead of getting the cached token while it runs, and a token that
-         * lives no longer than the safety margin is renewed on every call.
+         * margin, callers wait for each renewal instead of getting the cached token while it runs. A token that
+         * lives no longer than the safety margin is returned until it expires, and the next renewal waits for a
+         * delay as after a failed one; a warning is logged once. A token that lives only a little longer than the
+         * safety margin is renewed each time it enters the safety margin, once per its lifetime minus the safety
+         * margin.
          *
          * @param margin the renewal margin; must be greater than the safety margin
          * @return this builder
