@@ -204,13 +204,13 @@ class LineWorksTokenManagerSpec extends Specification {
         noExceptionThrown()
     }
 
-    def "rejects retryInterval longer than the default maxRetryInterval of 5 minutes"() {
+    def "accepts retryInterval longer than 5 minutes when maxRetryInterval is not set"() {
         when:
         create([retryInterval: Duration.ofMinutes(5).plusNanos(1)])
+        create([retryInterval: Duration.ofHours(1)])
 
         then:
-        def e = thrown(IllegalArgumentException)
-        e.message == "retryInterval must not be greater than maxRetryInterval"
+        noExceptionThrown()
     }
 
     def "rejects #field longer than 10 minutes"(String field) {
@@ -2346,6 +2346,12 @@ class LineWorksTokenManagerSpec extends Specification {
                                 unavailable()    | Duration.ofMinutes(10) | Duration.ofMinutes(30) | Duration.ofSeconds(10) | Duration.ofMinutes(35)    | [600, 600, 600]
         "400, 10 min up to 30 min" |
                                 clientRejected() | Duration.ofMinutes(10) | Duration.ofMinutes(30) | Duration.ofSeconds(10) | Duration.ofMinutes(35)    | [600, 1200]
+        "400, 10 min, no maximum set: the default maximum is raised to retryInterval" |
+                                clientRejected() | Duration.ofMinutes(10) | null                   | Duration.ofSeconds(10) | Duration.ofMinutes(35)    | [600, 600, 600]
+        "503, 10 min, no maximum set" |
+                                unavailable()    | Duration.ofMinutes(10) | null                   | Duration.ofSeconds(10) | Duration.ofMinutes(35)    | [600, 600, 600]
+        "400, 2 min, no maximum set: the default maximum stays 5 min" |
+                                clientRejected() | Duration.ofMinutes(2)  | null                   | Duration.ofSeconds(10) | Duration.ofMinutes(20)    | [120, 240, 300, 300]
     }
 
     def "backs off up to #kind after a JWT request fails with #description"(
@@ -2742,6 +2748,8 @@ class LineWorksTokenManagerSpec extends Specification {
 
     def "leaves the early attempt when the failed renewal returned the cached token, however late the clock is read"() {
         given: "a token with 30.3 seconds left, and a clock that jumps 0.5 seconds if read after the renewal"
+        // The hook does not fire while the manager decides the early attempt from the clock reading it throws or
+        // returns with. It is there to fail this spec if a later reading, after the renewal, decides it instead.
         def clock = new HookClock(new MutableClock(NOW), { HookClock c ->
             if (inManagerMethod("renewUsingEarlyAttempt") && !inManagerMethod("renewOrRecordFailure")) {
                 c.fired = true

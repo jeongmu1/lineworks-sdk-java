@@ -22,9 +22,11 @@ import java.util.function.LongSupplier;
  * <ol>
  *   <li>with the refresh token, keeping the previous refresh token when the response omits a new one, and the
  *       scopes granted so far: the configured scopes are requested again only with a new JWT;
- *   <li>with a new JWT if the refresh fails for any reason other than an interrupt of the calling thread, or if
- *       there is no refresh token;
- *   <li>if that fails too, the cached token is still returned while it is outside the
+ *   <li>with a new JWT if there is no refresh token, or if the refresh shows that the refresh token is the
+ *       problem: the refresh is rejected with a 4xx status other than 408 and 429, or its response is malformed.
+ *       Other refresh failures (408, 429, 5xx, a failed or timed-out request, an interrupt) are not retried with
+ *       a JWT, since a new JWT would not fix them;
+ *   <li>if the renewal fails, the cached token is still returned while it is outside the
  *       {@linkplain Builder#safetyMargin(Duration) safety margin}; otherwise the failure is thrown.
  * </ol>
  *
@@ -148,12 +150,15 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         Checks.requirePositive(builder.margin, "margin");
         Checks.requirePositive(builder.safetyMargin, "safetyMargin");
         Checks.requirePositive(builder.retryInterval, "retryInterval");
-        Checks.requirePositive(builder.maxRetryInterval, "maxRetryInterval");
+        // Left unset, the maximum is raised to retryInterval, so a long retryInterval alone keeps working.
+        Duration maxRetry = builder.maxRetryIntervalSet
+                ? Checks.requirePositive(builder.maxRetryInterval, "maxRetryInterval")
+                : max(DEFAULT_MAX_RETRY_INTERVAL, builder.retryInterval);
         Set<String> normalizedScopes = Checks.normalizeScopes(builder.scopes);
         if (builder.margin.compareTo(builder.safetyMargin) <= 0) {
             throw new IllegalArgumentException("margin must be greater than safetyMargin");
         }
-        if (builder.retryInterval.compareTo(builder.maxRetryInterval) > 0) {
+        if (builder.retryInterval.compareTo(maxRetry) > 0) {
             throw new IllegalArgumentException("retryInterval must not be greater than maxRetryInterval");
         }
 
@@ -163,7 +168,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         this.margin = builder.margin;
         this.safetyMargin = builder.safetyMargin;
         this.retryInterval = builder.retryInterval;
-        this.maxRetryInterval = builder.maxRetryInterval;
+        this.maxRetryInterval = maxRetry;
         this.transientRetryCap = min(max(TRANSIENT_RETRY_CAP, retryInterval), maxRetryInterval);
         this.clock = builder.clock;
         this.ticker = ticker;
@@ -757,7 +762,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         private Duration margin = DEFAULT_MARGIN;
         private Duration safetyMargin = DEFAULT_SAFETY_MARGIN;
         private Duration retryInterval = DEFAULT_RETRY_INTERVAL;
-        private Duration maxRetryInterval = DEFAULT_MAX_RETRY_INTERVAL;
+        private Duration maxRetryInterval;
+        private boolean maxRetryIntervalSet;
         private URI tokenUri = HttpTokenEndpoint.DEFAULT_URI;
         private Duration connectTimeout = HttpTokenEndpoint.DEFAULT_CONNECT_TIMEOUT;
         // Track explicit calls: null is a value to reject in build(), not "unset".
@@ -812,7 +818,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * the safety margin, and the failure otherwise, without a request, so an outage or a wrong setting does not
          * send token requests on every call.
          *
-         * @param retryInterval the first delay; must be positive and not greater than the maximum retry interval
+         * @param retryInterval the first delay; must be positive and, if a maximum retry interval is set, not greater
+         *     than it
          * @return this builder
          */
         public Builder retryInterval(final Duration retryInterval) {
@@ -821,7 +828,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         }
 
         /**
-         * Sets the longest delay between token requests while renewals keep failing. Defaults to 5 minutes.
+         * Sets the longest delay between token requests while renewals keep failing. Defaults to 5 minutes, or the
+         * {@linkplain #retryInterval(Duration) retry interval} if that is longer.
          *
          * <p>The delay grows up to this value when the JWT request keeps being rejected with a 4xx status other than
          * 408 and 429, which a retry does not fix, for example after a wrong client secret. After other failures it
@@ -833,6 +841,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          */
         public Builder maxRetryInterval(final Duration maxRetryInterval) {
             this.maxRetryInterval = maxRetryInterval;
+            this.maxRetryIntervalSet = true;
             return this;
         }
 
@@ -931,7 +940,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * @throws NullPointerException if a required value or a scope is {@code null}
          * @throws IllegalArgumentException if the private key is not an RSA PKCS#8 PEM, {@code scopes} has no scope
          *     or a scope with a control character, a margin or a retry interval is not positive, {@code retryInterval}
-         *     is greater than {@code maxRetryInterval}, a timeout is not
+         *     is greater than a {@code maxRetryInterval} that was set, a timeout is not
          *     positive or is longer than 10 minutes, {@code margin} is not greater than {@code safetyMargin}, {@code tokenUri} is not an absolute
          *     https URI or an http URI to a loopback host or has a port outside 1-65535, or {@code httpClient} follows redirects or has a connect
          *     timeout longer than 10 minutes
