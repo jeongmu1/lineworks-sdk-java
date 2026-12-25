@@ -402,8 +402,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
                 auth);
     }
 
+    // A margin longer than half the lifetime is cut to half, so each token is renewed at most once per half its
+    // lifetime instead of on every call. It stays at least the safety margin: a fresh token must also be usable.
     private boolean isFresh(TokenState s) {
-        return hasMoreThan(s, margin);
+        return s != null && hasMoreThan(s, max(min(margin, s.lifetime().dividedBy(2)), safetyMargin));
     }
 
     private boolean isUsable(TokenState s) {
@@ -422,12 +424,12 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     private void warnIfMarginTooLong(Duration lifetime) {
         if (marginWarned) return;
 
-        if (margin.compareTo(lifetime) >= 0) {
+        if (margin.compareTo(lifetime.dividedBy(2)) > 0) {
             marginWarned = true;
             pendingLogs.add(() -> LOGGER.log(
                     Level.WARNING,
-                    "Refresh margin {0} is not shorter than the token lifetime {1}; the token will be renewed on every"
-                            + " call",
+                    "Refresh margin {0} is longer than half the token lifetime {1}; the token is renewed at half its"
+                            + " lifetime instead",
                     margin,
                     lifetime));
         }
@@ -661,6 +663,12 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
 
         /**
          * Sets how long before expiry the token is renewed. Defaults to 5 minutes.
+         *
+         * <p>For a token whose lifetime is less than twice this margin, half the lifetime is used instead, and a
+         * warning is logged once, so a margin set for 24-hour tokens does not renew 1-hour tokens on every call. The
+         * margin used is never shorter than the safety margin: with tokens that live less than twice the safety
+         * margin, callers wait for each renewal instead of getting the cached token while it runs, and a token that
+         * lives no longer than the safety margin is renewed on every call.
          *
          * @param margin the renewal margin; must be greater than the safety margin
          * @return this builder

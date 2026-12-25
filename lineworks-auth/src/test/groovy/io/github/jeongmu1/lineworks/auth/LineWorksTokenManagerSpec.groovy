@@ -577,11 +577,12 @@ class LineWorksTokenManagerSpec extends Specification {
         !warnings[0].message.contains("margin")
     }
 
-    def "warns once when the margin is not shorter than the token lifetime"() {
-        given: "a margin longer than the 1-hour tokens the endpoint issues"
+    def "renews at half the lifetime and warns once when the margin is longer than half of it (#description)"(
+            Duration margin, String description) {
+        given: "a margin longer than half the 1-hour tokens the endpoint issues"
         def clock = new MutableClock(NOW)
         def endpoint = Mock(TokenEndpoint)
-        def manager = create([endpoint: endpoint, clock: clock, margin: Duration.ofHours(2)])
+        def manager = create([endpoint: endpoint, clock: clock, margin: margin])
 
         when: "the first call issues a token"
         manager.getToken()
@@ -589,15 +590,78 @@ class LineWorksTokenManagerSpec extends Specification {
         then:
         1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
         warnings.size() == 1
-        warnings[0].message.contains("margin")
+        new SimpleFormatter().formatMessage(warnings[0]) ==
+                "Refresh margin $margin is longer than half the token lifetime PT1H; the token is renewed at half its lifetime instead"
 
-        when: "the next call, at the same time, finds the new token already inside the margin"
+        when: "calls up to 1 second before half the lifetime"
+        manager.getToken()
+        clock.instant = NOW + Duration.ofMinutes(30).minusSeconds(1)
+        manager.getToken()
+
+        then: "send no request"
+        0 * endpoint._
+
+        when: "a call at half the lifetime"
+        clock.instant = NOW + Duration.ofMinutes(30)
         def token = manager.getToken()
 
-        then: "it renews again but does not warn again"
-        1 * endpoint.refresh("rt-1", _) >> issued("at-2", "rt-2", NOW + Duration.ofHours(1))
+        then: "renews, and does not warn again"
+        1 * endpoint.refresh("rt-1", _) >> issued("at-2", "rt-2", NOW + Duration.ofMinutes(90))
         token.accessToken() == "at-2"
         warnings.size() == 1
+
+        where:
+        margin                              | description
+        Duration.ofMinutes(30).plusNanos(1) | "just over half"
+        Duration.ofHours(1)                 | "the lifetime"
+        Duration.ofHours(2)                 | "twice the lifetime"
+    }
+
+    def "does not warn when the margin is half the lifetime"() {
+        given:
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: CLOCK, margin: Duration.ofMinutes(30)])
+
+        when:
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        warnings.empty
+    }
+
+    def "renews short-lived tokens at half the lifetime, but not inside the safety margin (#description)"(
+            Duration lifetime, int expected, String description) {
+        given: "an endpoint whose tokens live #lifetime, much shorter than the default 5-minute margin"
+        def clock = new MutableClock(NOW)
+        def requests = new AtomicInteger()
+        TokenEndpoint endpoint = [
+                issue  : { String assertion, Set<String> requested ->
+                    requests.incrementAndGet()
+                    issued("at-0", "rt-0", clock.instant() + lifetime)
+                },
+                refresh: { String refreshToken, Set<String> requested ->
+                    def n = requests.incrementAndGet()
+                    issued("at-$n", "rt-$n", clock.instant() + lifetime)
+                }
+        ] as TokenEndpoint
+        def manager = create([endpoint: endpoint, clock: clock])
+
+        when: "1000 calls, one every half second"
+        def left = []
+        for (int i = 0; i < 1000; i++) {
+            clock.instant = NOW + Duration.ofMillis(500L * i)
+            left << Duration.between(clock.instant(), manager.getToken().expiresAt())
+        }
+
+        then: "one request per renewal, not one per call, and no token handed out inside the 30-second safety margin"
+        requests.get() == expected
+        left.every { it > Duration.ofSeconds(30) }
+
+        where:
+        lifetime               | expected | description
+        Duration.ofSeconds(60) | 17       | "60 seconds: renewed with 30 seconds left, half the lifetime"
+        Duration.ofSeconds(50) | 25       | "50 seconds: renewed with 30 seconds left, the safety margin"
     }
 
     def "renews instead of failing when the margins are too long to add to the clock"() {
@@ -615,11 +679,12 @@ class LineWorksTokenManagerSpec extends Specification {
         then:
         1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
 
-        when: "the next call compares the cached token with both margins"
+        when: "the next call compares the cached token with both margins, at half the lifetime"
+        clock.instant = NOW + Duration.ofMinutes(30)
         def token = manager.getToken()
 
         then: "the token is inside both, so it is renewed"
-        1 * endpoint.refresh("rt-1", _) >> issued("at-2", "rt-2", NOW + Duration.ofHours(1))
+        1 * endpoint.refresh("rt-1", _) >> issued("at-2", "rt-2", NOW + Duration.ofHours(2))
         token.accessToken() == "at-2"
     }
 
@@ -1310,7 +1375,7 @@ class LineWorksTokenManagerSpec extends Specification {
         description                                | seenFailure | margin                | trigger
         "invalidated"                              | false       | Duration.ofMinutes(5) | { m, c, t -> m.invalidate(t) }
         "past the margin"                          | false       | Duration.ofMinutes(5) | { m, c, t -> c.instant = NOW + Duration.ofMinutes(116) }
-        "margin longer than a lifetime"            | false       | Duration.ofHours(2)   | { m, c, t -> }
+        "margin longer than half a lifetime"       | false       | Duration.ofHours(2)   | { m, c, t -> c.instant = NOW + Duration.ofMinutes(92) }
         "invalidated, caller had seen the failure" | true        | Duration.ofMinutes(5) | { m, c, t -> m.invalidate(t) }
     }
 
