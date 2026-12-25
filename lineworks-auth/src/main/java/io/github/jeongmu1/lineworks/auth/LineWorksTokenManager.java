@@ -39,9 +39,10 @@ import java.util.function.LongSupplier;
  * <p>Messages about a renewal are logged through {@link System.Logger} after it ends and the lock is released, so a
  * log handler may call {@link #getToken()}, for example to send a warning through a bot. An exception from a log
  * handler does not change the result: it is added as suppressed to the exception {@code getToken()} throws, or
- * dropped when the call succeeds. A {@code getToken()} call made on the renewing thread while the renewal still runs
- * does not renew again: it gets the cached token if it is outside the safety margin, and an
- * {@link IllegalStateException} otherwise.
+ * dropped when the call succeeds. A {@code getToken()} call made on the renewing thread, while the renewal runs or
+ * its messages are logged, does not renew again: it gets the cached token if it is outside the safety margin;
+ * otherwise, once the renewal has failed, a {@link LineWorksAuthException} like the one waiting callers get, and an
+ * {@link IllegalStateException} if there is no such failure.
  *
  * <p>Create one instance per app and share it. Do not share its refresh token with other instances or servers: with
  * Refresh Token Rotation off, each refresh revokes the access token previously refreshed from the same refresh token.
@@ -72,6 +73,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     // Log calls made while renewing, run by getToken() after it releases the lock: a handler that calls getToken()
     // then sees the stored outcome instead of renewing again. Used only under lock.
     private final List<Runnable> pendingLogs = new ArrayList<>();
+
+    // Set while this thread runs the collected log calls. A getToken() from a log handler then does not renew: with
+    // no usable token, a renewal that fails again would log again and recurse until the stack overflows.
+    private final ThreadLocal<Boolean> logging = new ThreadLocal<>();
 
     // The ticker value when every renewal last failed and the cached token was kept; null if renewal may be tried
     // now. Read and written only under lock.
@@ -137,7 +142,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         TokenState current = state;
         if (isFresh(current)) return current.issued().token();
         // A call back on the renewing thread, such as from the endpoint, would otherwise renew again from scratch.
-        if (lock.isHeldByCurrentThread()) return reentered(current);
+        if (lock.isHeldByCurrentThread() || logging.get() != null) return reentered(current);
         // Read before waiting: a failure stored after this point ended a renewal this call waited for.
         RuntimeException failureSeen = lastFailure;
 
@@ -164,21 +169,32 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      * nor stop the remaining messages: its exception is added as suppressed to {@code thrown}, or dropped when the
      * call succeeds, as a {@link java.util.logging.ErrorManager} would.
      */
-    private static void log(final List<Runnable> logs, final RuntimeException thrown) {
-        for (Runnable log : logs) {
-            try {
-                log.run();
-            } catch (RuntimeException e) {
-                if (thrown != null && thrown != e) thrown.addSuppressed(e);
+    private void log(final List<Runnable> logs, final RuntimeException thrown) {
+        if (logs.isEmpty()) return;
+        logging.set(Boolean.TRUE);
+        try {
+            for (Runnable log : logs) {
+                try {
+                    log.run();
+                } catch (RuntimeException e) {
+                    if (thrown != null && thrown != e) thrown.addSuppressed(e);
+                }
             }
+        } finally {
+            logging.remove();
         }
     }
 
-    /** Answers a getToken() call made while this thread holds the lock, without renewing. */
+    /**
+     * Answers a getToken() call made while this thread renews or logs about a renewal, without renewing. While logging,
+     * the renewal has ended, so its failure, if any, is the latest one: a copy of it is thrown.
+     */
     private AccessToken reentered(final TokenState current) {
         if (isUsable(current)) return current.issued().token();
-        throw new IllegalStateException("getToken() was called on the thread that is renewing the token, for example"
-                + " from a log handler, and there is no usable cached token");
+        RuntimeException failure = lastFailure;
+        if (failure != null && !lock.isHeldByCurrentThread()) throw shared(failure);
+        throw new IllegalStateException("getToken() was called while this thread renews the token or logs about it,"
+                + " for example from a log handler, and there is no usable cached token");
     }
 
     // Called only while holding the lock.

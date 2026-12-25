@@ -1590,7 +1590,6 @@ class LineWorksTokenManagerSpec extends Specification {
     def "logs the margin warning once after releasing the lock, even when its handler calls getToken()"() {
         given: "a margin longer than the token lifetime, so each call renews"
         def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
-        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(1))
         def endpoint = Mock(TokenEndpoint)
         def manager = create([endpoint: endpoint, clock: CLOCK, margin: Duration.ofHours(2)])
         def handler = new CallingHandler(manager)
@@ -1599,13 +1598,12 @@ class LineWorksTokenManagerSpec extends Specification {
         when:
         def token = manager.getToken()
 
-        then: "the handler's call renews after the first token is stored"
+        then: "the handler's call gets the stored token without renewing while the messages are written"
         1 * endpoint.issue(_, _) >> first
-        1 * endpoint.refresh("rt-1", _) >> second
         0 * endpoint._
         token == first.token()
         handler.lockHeld == [false]
-        handler.results == [second.token()]
+        handler.results == [first.token()]
 
         and:
         warnings.size() == 1
@@ -1613,6 +1611,47 @@ class LineWorksTokenManagerSpec extends Specification {
 
         cleanup:
         JUL_LOGGER.removeHandler(handler)
+    }
+
+    def "does not renew again when a log handler calls getToken() while the messages of a failed renewal are written"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def issueFailure = new LineWorksAuthException(400, "invalid_request", "client_id or client_secret is not valid.")
+        def handler = new CallingHandler(manager, Level.FINE)
+        def level = JUL_LOGGER.level
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "at the safety margin, the refresh and the reissue fail, and the DEBUG handler asks for a token"
+        JUL_LOGGER.level = Level.FINE
+        JUL_LOGGER.addHandler(handler)
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        manager.getToken()
+
+        then: "one refresh and one reissue; the caller gets the failure"
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(401, "unauthorized_client", "bad refresh token") }
+        1 * endpoint.issue(_, _) >> { throw issueFailure }
+        def e = thrown(LineWorksAuthException)
+        e.is(issueFailure)
+
+        and: "the handler's call gets a copy of that failure instead of renewing"
+        handler.lockHeld == [false]
+        handler.results.size() == 1
+        with(handler.results[0] as LineWorksAuthException) {
+            cause.is(issueFailure)
+            status == 400
+            error == "invalid_request"
+        }
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+        JUL_LOGGER.level = level
     }
 
     def "warns after releasing the lock when the granted scopes differ from the #basis ones"(
@@ -1794,8 +1833,8 @@ class LineWorksTokenManagerSpec extends Specification {
         "returns the usable cached token"            | true   | { result, cachedToken -> result == cachedToken }
         "throws when there is no usable cached token" | false  | { result, cachedToken ->
             result instanceof IllegalStateException
-                    && result.message == "getToken() was called on the thread that is renewing the token, for example" +
-                    " from a log handler, and there is no usable cached token"
+                    && result.message == "getToken() was called while this thread renews the token or logs about it," +
+                    " for example from a log handler, and there is no usable cached token"
         }
     }
 
@@ -1823,17 +1862,19 @@ class LineWorksTokenManagerSpec extends Specification {
     /** A log handler that calls getToken() on each WARNING, like one that forwards warnings to a bot. */
     static class CallingHandler extends Handler {
         final LineWorksTokenManager manager
+        final Level level
         final List<Boolean> lockHeld = []
         final List results = []
 
-        CallingHandler(LineWorksTokenManager manager) {
+        CallingHandler(LineWorksTokenManager manager, Level level = Level.WARNING) {
             this.manager = manager
+            this.level = level
         }
 
         @Override
         void publish(LogRecord record) {
             // Cut the recursion the old code runs into, so a failing run ends quickly.
-            if (record.level != Level.WARNING || lockHeld.size() >= 3) return
+            if (record.level != level || lockHeld.size() >= 3) return
             lockHeld << manager.@lock.heldByCurrentThread
             try {
                 results << manager.getToken()
