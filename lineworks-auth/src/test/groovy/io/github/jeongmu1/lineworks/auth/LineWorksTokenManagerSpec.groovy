@@ -1654,6 +1654,53 @@ class LineWorksTokenManagerSpec extends Specification {
         JUL_LOGGER.level = level
     }
 
+    def "gives a log handler the failure of the renewal being logged, not an earlier one"() {
+        given:
+        def clock = new MutableClock(NOW)
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock])
+        def earlier = new LineWorksAuthException(400, "invalid_request", "client_id or client_secret is not valid.")
+        def interrupted = new LineWorksAuthException("Token request was interrupted", new InterruptedException())
+        def handler = new CallingHandler(manager, Level.FINE)
+        def level = JUL_LOGGER.level
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "at the safety margin, the refresh and the reissue fail: the last failure is stored"
+        JUL_LOGGER.level = Level.FINE
+        JUL_LOGGER.addHandler(handler)
+        clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
+        failureOf { manager.getToken() }
+
+        then:
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(401, "unauthorized_client", "bad") }
+        1 * endpoint.issue(_, _) >> { throw earlier }
+
+        when: "the next refresh fails and its reissue is interrupted, which is not stored as the last failure"
+        def thrownByCall = failureOf { manager.getToken() }
+        def interruptKept = Thread.interrupted()
+
+        then: "the handler of this call gets a copy of the interrupt, not of the earlier failure"
+        1 * endpoint.refresh("rt-1", _) >> { throw new LineWorksAuthException(401, "unauthorized_client", "bad") }
+        1 * endpoint.issue(_, _) >> {
+            Thread.currentThread().interrupt()
+            throw interrupted
+        }
+        thrownByCall.is(interrupted)
+        interruptKept
+        handler.results.size() == 2
+        (handler.results[1] as LineWorksAuthException).cause.is(interrupted)
+
+        cleanup:
+        JUL_LOGGER.removeHandler(handler)
+        JUL_LOGGER.level = level
+        Thread.interrupted()
+    }
+
     def "warns after releasing the lock when the granted scopes differ from the #basis ones"(
             String basis, Set<String> firstScopes, Set<String> secondScopes, String expected) {
         given:
@@ -1749,7 +1796,7 @@ class LineWorksTokenManagerSpec extends Specification {
         JUL_LOGGER.removeHandler(handler)
     }
 
-    def "throws the renewal failure with the log handler's exception suppressed when the handler throws"() {
+    def "throws the renewal failure unchanged when a log handler throws"() {
         given: "a refresh that fails and logs at DEBUG, then a reissue that fails too"
         def clock = new MutableClock(NOW)
         def endpoint = Mock(TokenEndpoint)
@@ -1772,13 +1819,13 @@ class LineWorksTokenManagerSpec extends Specification {
         clock.instant = NOW + Duration.ofMinutes(59).plusSeconds(30)
         manager.getToken()
 
-        then: "the caller gets the renewal failure, with the handler's exception kept as suppressed"
+        then: "the caller gets the renewal failure; the handler's exception is not attached to that shared object"
         1 * endpoint.refresh("rt-1", _) >> { throw refreshFailure }
         1 * endpoint.issue(_, _) >> { throw issueFailure }
         def e = thrown(LineWorksAuthException)
         e.is(issueFailure)
         published.size() == 1
-        e.suppressed.any { it instanceof IllegalStateException && it.message == "handler failed" }
+        e.suppressed as List == [refreshFailure]
 
         cleanup:
         JUL_LOGGER.removeHandler(handler)

@@ -37,12 +37,11 @@ import java.util.function.LongSupplier;
  * callers waiting for it renew on their own.
  *
  * <p>Messages about a renewal are logged through {@link System.Logger} after it ends and the lock is released, so a
- * log handler may call {@link #getToken()}, for example to send a warning through a bot. An exception from a log
- * handler does not change the result: it is added as suppressed to the exception {@code getToken()} throws, or
- * dropped when the call succeeds. A {@code getToken()} call made on the renewing thread, while the renewal runs or
- * its messages are logged, does not renew again: it gets the cached token if it is outside the safety margin;
- * otherwise, once the renewal has failed, a {@link LineWorksAuthException} like the one waiting callers get, and an
- * {@link IllegalStateException} if there is no such failure.
+ * log handler may call {@link #getToken()}, for example to send a warning through a bot. A runtime exception from a
+ * log handler is dropped and does not change the result; an {@link Error} propagates. A {@code getToken()} call made
+ * on the renewing thread, while the renewal runs or its messages are logged, does not renew again: it gets the cached
+ * token if it is outside the safety margin; otherwise, once the renewal has failed, a {@link LineWorksAuthException}
+ * like the one waiting callers get, and an {@link IllegalStateException} if there is no such failure.
  *
  * <p>Create one instance per app and share it. Do not share its refresh token with other instances or servers: with
  * Refresh Token Rotation off, each refresh revokes the access token previously refreshed from the same refresh token.
@@ -74,9 +73,10 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     // then sees the stored outcome instead of renewing again. Used only under lock.
     private final List<Runnable> pendingLogs = new ArrayList<>();
 
-    // Set while this thread runs the collected log calls. A getToken() from a log handler then does not renew: with
-    // no usable token, a renewal that fails again would log again and recurse until the stack overflows.
-    private final ThreadLocal<Boolean> logging = new ThreadLocal<>();
+    // Set while this thread runs the collected log calls, to the outcome of the call being logged. A getToken() from
+    // a log handler then does not renew: with no usable token, a renewal that fails again would log again and recurse
+    // until the stack overflows.
+    private final ThreadLocal<Logging> logging = new ThreadLocal<>();
 
     // The ticker value when every renewal last failed and the cached token was kept; null if renewal may be tried
     // now. Read and written only under lock.
@@ -137,6 +137,12 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         return new Builder(credentials, scopes);
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * @throws IllegalStateException if called on a thread that is renewing the token or logging about it, for example
+     *     from a log handler, when there is no usable cached token and that renewal has not failed
+     */
     @Override
     public AccessToken getToken() {
         TokenState current = state;
@@ -165,34 +171,41 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     }
 
     /**
-     * Runs the collected log calls. A failing log handler must not change what {@code getToken()} returns or throws,
-     * nor stop the remaining messages: its exception is added as suppressed to {@code thrown}, or dropped when the
-     * call succeeds, as a {@link java.util.logging.ErrorManager} would.
+     * Runs the collected log calls. A log handler's runtime exception must not change what {@code getToken()} returns
+     * or throws, nor stop the remaining messages, so it is dropped, as a {@link java.util.logging.ErrorManager} would.
+     * It is not attached to {@code thrown}: that exception is shared with the callers that waited for this renewal.
+     *
+     * @param thrown what this call throws, or {@code null} if it returns a token
      */
     private void log(final List<Runnable> logs, final RuntimeException thrown) {
         if (logs.isEmpty()) return;
-        logging.set(Boolean.TRUE);
+        logging.set(new Logging(thrown));
         try {
             for (Runnable log : logs) {
-                try {
-                    log.run();
-                } catch (RuntimeException e) {
-                    if (thrown != null && thrown != e) thrown.addSuppressed(e);
-                }
+                runIgnoringFailure(log);
             }
         } finally {
             logging.remove();
         }
     }
 
+    private static void runIgnoringFailure(final Runnable log) {
+        try {
+            log.run();
+        } catch (RuntimeException ignored) {
+            // A broken log handler must not change the outcome of getToken().
+        }
+    }
+
     /**
      * Answers a getToken() call made while this thread renews or logs about a renewal, without renewing. While logging,
-     * the renewal has ended, so its failure, if any, is the latest one: a copy of it is thrown.
+     * a copy of what the logged call throws, if anything, is thrown: lastFailure may be older, for example after an
+     * interrupt, or newer, from another thread.
      */
     private AccessToken reentered(final TokenState current) {
         if (isUsable(current)) return current.issued().token();
-        RuntimeException failure = lastFailure;
-        if (failure != null && !lock.isHeldByCurrentThread()) throw shared(failure);
+        Logging context = lock.isHeldByCurrentThread() ? null : logging.get();
+        if (context != null && context.thrown() != null) throw shared(context.thrown());
         throw new IllegalStateException("getToken() was called while this thread renews the token or logs about it,"
                 + " for example from a log handler, and there is no usable cached token");
     }
@@ -418,6 +431,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      * @param receivedAt the ticker value when the token was stored
      * @param lifetime the time the token had left then, by its {@code expiresAt}
      */
+    /** The outcome of the getToken() call whose messages this thread is logging. */
+    private record Logging(RuntimeException thrown) {}
+
     private record TokenState(IssuedToken issued, boolean invalidated, long receivedAt, Duration lifetime) {
 
         /**
