@@ -14,6 +14,6 @@ local.properties
 
 # Local Claude Code instructions (kept out of the public repo)
 CLAUDE.md
-docs/
+docs/private/
 
 .kotlin/

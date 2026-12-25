@@ -1,5 +1,7 @@
 # lineworks-sdk-java
 
+English | [日本語](README.ja.md) | [한국어](README.ko.md)
+
 > Unofficial Java SDK for the LINE WORKS API 2.0. Not affiliated with or endorsed by LINE WORKS Corp.
 
 Status: **work in progress** (0.1.0-SNAPSHOT)
@@ -9,6 +11,8 @@ Status: **work in progress** (0.1.0-SNAPSHOT)
 - `lineworks-client` — *planned*
 - `lineworks-webhook` — *planned*
 - `lineworks-spring-boot-starter` — *planned*
+
+See the [roadmap](docs/ROADMAP.md) for what each version adds.
 
 ## Requirements
 - Java 17+ (artifacts are compiled for Java 17; CI tests on 17, 21 and 25)
