@@ -419,11 +419,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      * longer one.
      */
     private boolean isShortLivedAndUnexpired(final TokenState s) {
-        return s != null && isShortLived(s.lifetime()) && hasMoreThan(s, Duration.ZERO);
-    }
-
-    private boolean isShortLived(final Duration lifetime) {
-        return lifetime.compareTo(safetyMargin) <= 0;
+        return s != null && s.shortLived() && hasMoreThan(s, Duration.ZERO);
     }
 
     // Only the first invalidation in a row may use the early attempt: for later ones it would skip the invalidate
@@ -438,14 +434,20 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         Duration lifetime = Duration.between(requestWall, renewed.token().expiresAt());
         warnIfMarginTooLong(lifetime);
         lastFailure = null;
-        boolean shortLived = isShortLived(lifetime);
+        // Judge by the time left now, not by the lifetime: the endpoint counts expiresAt from a later instant than
+        // requestWall, and the response takes time to arrive, so a token can be inside the safety margin when it
+        // comes back although its lifetime is longer. Both clocks are read once for every decision below.
+        long storedTicker = ticker.getAsLong();
+        Instant storedWall = clock.instant();
+        Duration left = new TokenState(renewed, false, requestTicker, lifetime, false, false)
+                .remaining(storedTicker, storedWall);
+        boolean shortLived = left.compareTo(safetyMargin) <= 0;
         if (shortLived) {
             // The token is not usable from the start, so the next call would renew again: delay that renewal as
             // after a failure, doubling while tokens keep coming back like this.
-            warnIfShortLived(lifetime);
+            warnIfShortLived(left);
             Duration previous = backoff == null ? null : backoff.delay();
-            backoff = new Backoff(
-                    nextDelay(previous, retryInterval, transientRetryCap), ticker.getAsLong(), clock.instant());
+            backoff = new Backoff(nextDelay(previous, retryInterval, transientRetryCap), storedTicker, storedWall);
         } else {
             backoff = null;
         }
@@ -456,8 +458,8 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
             invalidateBackoff = null;
         }
         // A token that had expired when it came back cannot use the early attempt: each one would bring the next.
-        boolean expired = lifetime.isNegative() || lifetime.isZero();
-        state = new TokenState(renewed, false, requestTicker, lifetime, shortLived && expired);
+        boolean expired = left.isNegative() || left.isZero();
+        state = new TokenState(renewed, false, requestTicker, lifetime, shortLived && expired, shortLived);
         return renewed.token();
     }
 
@@ -573,15 +575,15 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         }
     }
 
-    private void warnIfShortLived(final Duration lifetime) {
+    private void warnIfShortLived(final Duration left) {
         if (shortLifetimeWarned) return;
 
         shortLifetimeWarned = true;
         pendingLogs.add(() -> LOGGER.log(
                 Level.WARNING,
-                "The token endpoint returned a token that lives {0}, not longer than the safety margin {1}; renewals"
+                "The token endpoint returned a token that expires in {0}, within the safety margin {1}; renewals"
                         + " are delayed and the token is returned until it expires",
-                lifetime,
+                left,
                 safetyMargin));
     }
 
@@ -733,9 +735,16 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      * @param lifetime the time from the start of that request to {@code expiresAt}
      * @param earlyAttemptUsed whether a renewal was sent since the token stopped being usable, which uses up the one
      *     request allowed during the delay after a failure
+     * @param shortLived whether the token was already inside the safety margin when it came back, so it is returned
+     *     until it expires
      */
     private record TokenState(
-            IssuedToken issued, boolean invalidated, long requestedAt, Duration lifetime, boolean earlyAttemptUsed) {
+            IssuedToken issued,
+            boolean invalidated,
+            long requestedAt,
+            Duration lifetime,
+            boolean earlyAttemptUsed,
+            boolean shortLived) {
 
         /**
          * The time left: the shorter of the lifetime minus the ticks since {@code requestedAt}, and the time from
@@ -759,16 +768,21 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
         }
 
         TokenState asInvalidated() {
-            return new TokenState(issued, true, requestedAt, lifetime, earlyAttemptUsed);
+            return new TokenState(issued, true, requestedAt, lifetime, earlyAttemptUsed, shortLived);
         }
 
         TokenState withoutRefreshToken() {
             return new TokenState(
-                    new IssuedToken(issued.token(), null), invalidated, requestedAt, lifetime, earlyAttemptUsed);
+                    new IssuedToken(issued.token(), null),
+                    invalidated,
+                    requestedAt,
+                    lifetime,
+                    earlyAttemptUsed,
+                    shortLived);
         }
 
         TokenState withEarlyAttemptUsed(final boolean used) {
-            return new TokenState(issued, invalidated, requestedAt, lifetime, used);
+            return new TokenState(issued, invalidated, requestedAt, lifetime, used, shortLived);
         }
     }
 
@@ -836,7 +850,7 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
          * warning is logged once, so a margin set for 24-hour tokens does not renew 1-hour tokens on every call. The
          * margin used is never shorter than the safety margin: with tokens that live less than twice the safety
          * margin, callers wait for each renewal instead of getting the cached token while it runs. A token that
-         * lives no longer than the safety margin is returned until it expires, and the next renewal waits for a
+         * comes back with no more than the safety margin left is returned until it expires, and the next renewal waits for a
          * delay as after a failed one; a warning is logged once. A token that lives only a little longer than the
          * safety margin is renewed each time it enters the safety margin, once per its lifetime minus the safety
          * margin.
