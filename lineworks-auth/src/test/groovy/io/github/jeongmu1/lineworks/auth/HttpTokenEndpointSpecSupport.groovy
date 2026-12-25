@@ -23,6 +23,17 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLParameters
 import spock.lang.Specification
 
+/**
+ * Shared fields, setup and helpers for the {@link HttpTokenEndpoint} specs, one spec per behavior:
+ * <ul>
+ *   <li>{@link HttpTokenEndpointConfigSpec}: constructor and factory checks (timeouts, {@code tokenUri},
+ *       {@code withHttpClient})</li>
+ *   <li>{@link HttpTokenEndpointExchangeSpec}: request forms, response parsing, {@code expires_in}, scopes,
+ *       malformed 2xx</li>
+ *   <li>{@link HttpTokenEndpointErrorSpec}: error body mapping (OAuth and API format), secret masking</li>
+ *   <li>{@link HttpTokenEndpointTransportSpec}: connection failures, response size limit, timeouts, interrupts</li>
+ * </ul>
+ */
 abstract class HttpTokenEndpointSpecSupport extends Specification {
 
     static final Instant NOW = Instant.parse("2026-12-18T00:00:00Z")

@@ -5,7 +5,7 @@ import spock.util.time.MutableClock
 import java.net.http.HttpTimeoutException
 import java.time.Duration
 
-class LineWorksTokenManagerFallbackSpec extends TokenManagerSpecSupport {
+class LineWorksTokenManagerFallbackSpec extends LineWorksTokenManagerSpecSupport {
 
     def "issues a new token with a signed JWT when the refresh fails"() {
         given:

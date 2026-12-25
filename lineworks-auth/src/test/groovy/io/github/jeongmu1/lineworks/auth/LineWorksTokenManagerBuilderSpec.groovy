@@ -7,7 +7,7 @@ import java.net.http.HttpClient
 import java.nio.charset.StandardCharsets
 import java.time.Duration
 
-class LineWorksTokenManagerBuilderSpec extends TokenManagerSpecSupport {
+class LineWorksTokenManagerBuilderSpec extends LineWorksTokenManagerSpecSupport {
 
     def "builds with only the required values"() {
         when:

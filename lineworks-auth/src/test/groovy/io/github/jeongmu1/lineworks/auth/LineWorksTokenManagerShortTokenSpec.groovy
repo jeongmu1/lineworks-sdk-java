@@ -5,7 +5,7 @@ import spock.util.time.MutableClock
 import java.time.Duration
 import java.util.logging.SimpleFormatter
 
-class LineWorksTokenManagerShortTokenSpec extends TokenManagerSpecSupport {
+class LineWorksTokenManagerShortTokenSpec extends LineWorksTokenManagerSpecSupport {
 
     def "backs off #gaps between renewals while each token comes back with #description, and returns it meanwhile"(
             Duration life, List<Long> gaps, String description) {

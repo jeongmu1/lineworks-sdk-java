@@ -4,7 +4,7 @@ import spock.util.time.MutableClock
 
 import java.time.Duration
 
-class LineWorksTokenManagerEarlyRequestSpec extends TokenManagerSpecSupport {
+class LineWorksTokenManagerEarlyRequestSpec extends LineWorksTokenManagerSpecSupport {
 
     // Early attempt: the first renewal after the cached token stops being usable is sent even during the delay,
     // once per token

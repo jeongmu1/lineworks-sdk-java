@@ -8,7 +8,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.function.LongSupplier
 import java.util.logging.SimpleFormatter
 
-class LineWorksTokenManagerBackoffSpec extends TokenManagerSpecSupport {
+class LineWorksTokenManagerBackoffSpec extends LineWorksTokenManagerSpecSupport {
 
     // Invalidate backoff: invalidate() calls in a row delay the renewal, so an API that keeps rejecting tokens does
     // not get a token request per call

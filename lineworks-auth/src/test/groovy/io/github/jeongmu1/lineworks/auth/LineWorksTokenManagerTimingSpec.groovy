@@ -6,7 +6,7 @@ import java.time.Duration
 import java.util.concurrent.atomic.AtomicLong
 import java.util.function.LongSupplier
 
-class LineWorksTokenManagerTimingSpec extends TokenManagerSpecSupport {
+class LineWorksTokenManagerTimingSpec extends LineWorksTokenManagerSpecSupport {
 
     def "returns the cached token without a request within the retry interval after a failed renewal"() {
         given:

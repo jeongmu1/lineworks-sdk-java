@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Level
 import java.util.logging.SimpleFormatter
 
-class LineWorksTokenManagerLoggingSpec extends TokenManagerSpecSupport {
+class LineWorksTokenManagerLoggingSpec extends LineWorksTokenManagerSpecSupport {
 
     def "logs the cached-token warning after releasing the lock, so a handler that calls getToken() does not renew again"() {
         given:

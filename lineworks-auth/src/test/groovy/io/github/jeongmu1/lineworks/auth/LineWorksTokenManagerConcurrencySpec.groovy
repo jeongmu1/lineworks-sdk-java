@@ -9,7 +9,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-class LineWorksTokenManagerConcurrencySpec extends TokenManagerSpecSupport {
+class LineWorksTokenManagerConcurrencySpec extends LineWorksTokenManagerSpecSupport {
 
     def "issues only once when #threads threads ask for the first token at the same time"(int threads) {
         given:

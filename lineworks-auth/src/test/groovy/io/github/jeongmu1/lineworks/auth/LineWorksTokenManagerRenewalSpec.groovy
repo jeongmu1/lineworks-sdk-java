@@ -10,7 +10,7 @@ import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.SimpleFormatter
 
-class LineWorksTokenManagerRenewalSpec extends TokenManagerSpecSupport {
+class LineWorksTokenManagerRenewalSpec extends LineWorksTokenManagerSpecSupport {
 
     def "issues a token with a signed JWT on the first call"() {
         given:

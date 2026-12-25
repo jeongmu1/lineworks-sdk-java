@@ -19,7 +19,25 @@ import java.util.logging.Level
 import java.util.logging.LogRecord
 import java.util.logging.Logger
 
-abstract class TokenManagerSpecSupport extends Specification {
+/**
+ * Shared fields, setup and helpers for the {@link LineWorksTokenManager} specs, one spec per behavior:
+ * <ul>
+ *   <li>{@link LineWorksTokenManagerBuilderSpec}: builder validation (null checks, timeouts, {@code httpClient},
+ *       {@code tokenUri}, scopes, margins, retry intervals)</li>
+ *   <li>{@link LineWorksTokenManagerRenewalSpec}: first issue, cache, margin cap, granted scopes,
+ *       {@code invalidate()}, refresh token rotation</li>
+ *   <li>{@link LineWorksTokenManagerFallbackSpec}: JWT fallback and refresh failure classification,
+ *       tokens without a refresh token</li>
+ *   <li>{@link LineWorksTokenManagerConcurrencySpec}: concurrent callers, shared failures, overlapping renewals,
+ *       interrupts</li>
+ *   <li>{@link LineWorksTokenManagerTimingSpec}: retry interval, ticker versus wall clock, clock jumps, sleep</li>
+ *   <li>{@link LineWorksTokenManagerEarlyRequestSpec}: the one early request during a delay</li>
+ *   <li>{@link LineWorksTokenManagerBackoffSpec}: invalidate backoff and exponential backoff after failures</li>
+ *   <li>{@link LineWorksTokenManagerShortTokenSpec}: tokens that come back inside the safety margin</li>
+ *   <li>{@link LineWorksTokenManagerLoggingSpec}: logging after unlock, log handler re-entry, scope warnings</li>
+ * </ul>
+ */
+abstract class LineWorksTokenManagerSpecSupport extends Specification {
 
     static final Instant NOW = Instant.parse("2026-12-18T00:00:00Z")
     static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC)
