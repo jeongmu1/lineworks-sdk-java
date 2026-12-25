@@ -737,6 +737,21 @@ class HttpTokenEndpointSpec extends Specification {
         e.cause instanceof IOException
     }
 
+    def "wraps a body cut off before Content-Length"() {
+        given: "a server that declares 100 bytes, sends 10, then drops the connection"
+        respondCutOff(100, 10)
+
+        when:
+        endpoint().refresh("rt", SCOPES)
+
+        then: "it is a transport failure, not a malformed 2xx response"
+        def e = thrown(LineWorksAuthException)
+        e.status == 0
+        e.error == null
+        e.message == "Token request could not be sent"
+        e.cause instanceof IOException
+    }
+
     def "rejects a response body larger than the limit"() {
         given:
         respond(200, "x" * (HttpTokenEndpoint.MAX_RESPONSE_BYTES + 1))
@@ -1056,6 +1071,25 @@ class HttpTokenEndpointSpec extends Specification {
             exchange.responseBody.flush()
             stalled.await(5, TimeUnit.SECONDS)
             exchange.close()
+        }
+        server.start()
+    }
+
+    /**
+     * Starts a server that declares a body of {@code length} bytes, sends the first {@code sent} bytes of a valid token
+     * response, then drops the connection. Closing the exchange alone leaves the keep-alive socket open, so the server
+     * is stopped as well.
+     */
+    void respondCutOff(long length, int sent) {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/token") { HttpExchange exchange ->
+            exchange.requestBody.readAllBytes()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, length)
+            exchange.responseBody.write(OK_BODY.substring(0, sent).getBytes(StandardCharsets.UTF_8))
+            exchange.responseBody.flush()
+            exchange.close()
+            server.stop(0)
         }
         server.start()
     }
