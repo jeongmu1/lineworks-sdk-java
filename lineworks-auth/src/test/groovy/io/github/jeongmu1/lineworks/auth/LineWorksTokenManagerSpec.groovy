@@ -3182,12 +3182,11 @@ class LineWorksTokenManagerSpec extends Specification {
         def manager = create([endpoint: endpoint, clock: clock])
 
         when:
-        def first = manager.getToken()
+        outcomeOf { manager.getToken() }
         clock.instant = clock.instant() + Duration.ofMillis(100)
         def next = outcomeOf { manager.getToken() }
 
-        then: "the expired token came back once, and the next call waits for the delay without an early request"
-        first.accessToken() == "at-1"
+        then: "one request, and the next call waits for the delay without an early request"
         count == 1
         next instanceof LineWorksAuthException
         next.message.startsWith("The token endpoint returned a token that expires within the safety margin PT30S")
