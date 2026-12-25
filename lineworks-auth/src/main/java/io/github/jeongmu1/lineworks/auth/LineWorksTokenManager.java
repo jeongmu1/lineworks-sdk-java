@@ -35,6 +35,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * request, and the next call tries again. A renewal that ends because its thread was interrupted is not shared: the
  * callers waiting for it renew on their own.
  *
+ * <p>Messages about a renewal are logged through {@link System.Logger} after it ends and the lock is released, so a
+ * log handler may call {@link #getToken()}, for example to send a warning through a bot. A {@code getToken()} call
+ * made on the renewing thread while the renewal still runs does not renew again: it gets the cached token if it is
+ * outside the safety margin, and an {@link IllegalStateException} otherwise.
+ *
  * <p>Create one instance per app and share it. Do not share its refresh token with other instances or servers: with
  * Refresh Token Rotation off, each refresh revokes the access token previously refreshed from the same refresh token.
  *
