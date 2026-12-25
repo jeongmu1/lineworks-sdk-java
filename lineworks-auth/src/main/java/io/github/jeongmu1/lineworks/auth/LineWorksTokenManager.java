@@ -88,8 +88,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     private final Duration safetyMargin;
     private final Duration retryInterval;
     private final Clock clock;
-    // Monotonic nanoseconds, such as System.nanoTime(). Token age and the retry interval are measured with it, so a
-    // wall clock that jumps does not stretch a token past its lifetime. The clock only converts expiresAt.
+    // Monotonic nanoseconds, such as System.nanoTime(). A token's remaining time is the shorter of the two counts,
+    // by this ticker and by the wall clock against expiresAt: a wall clock moved back cannot stretch a token past its
+    // lifetime, and a ticker that stopped while the machine slept cannot either. The retry interval uses the ticker.
     private final LongSupplier ticker;
 
     // Takes the builder instead of one parameter per setting; the values are checked here, not in the builder.
@@ -266,7 +267,9 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
     // Compares the remaining lifetime instead of adding the margin to a point in time, which overflows for huge
     // margins.
     private boolean hasMoreThan(TokenState s, Duration lead) {
-        return s != null && !s.invalidated() && s.remaining(ticker.getAsLong()).compareTo(lead) > 0;
+        return s != null
+                && !s.invalidated()
+                && s.remaining(ticker.getAsLong(), clock.instant()).compareTo(lead) > 0;
     }
 
     // Called only while holding the lock.
@@ -380,9 +383,14 @@ public final class LineWorksTokenManager implements LineWorksTokenProvider {
      */
     private record TokenState(IssuedToken issued, boolean invalidated, long receivedAt, Duration lifetime) {
 
-        /** The time left at the ticker value {@code now}. */
-        Duration remaining(final long now) {
-            return lifetime.minus(Duration.ofNanos(now - receivedAt));
+        /**
+         * The time left: the shorter of the lifetime minus the ticks since {@code receivedAt}, and the time from
+         * {@code wallNow} to {@code expiresAt}. Trusting the shorter one errs only toward renewing early.
+         */
+        Duration remaining(final long tickerNow, final Instant wallNow) {
+            Duration byTicker = lifetime.minus(Duration.ofNanos(tickerNow - receivedAt));
+            Duration byWall = Duration.between(wallNow, issued.token().expiresAt());
+            return byTicker.compareTo(byWall) <= 0 ? byTicker : byWall;
         }
 
         TokenState asInvalidated() {

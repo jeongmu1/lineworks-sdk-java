@@ -1236,28 +1236,68 @@ class LineWorksTokenManagerSpec extends Specification {
         thrown(LineWorksAuthException)
     }
 
-    def "does not renew early when the wall clock jumps forward"() {
+    def "renews early when the wall clock jumps forward, trusting the shorter remaining time"() {
         given:
         def clock = new MutableClock(NOW)
         def nanos = new AtomicLong()
         def endpoint = Mock(TokenEndpoint)
         def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
-        def first = issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(3))
 
         when: "the first call issues a token"
         manager.getToken()
 
         then:
-        1 * endpoint.issue(_, _) >> first
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
 
-        when: "one minute passes while the wall clock jumps two hours ahead"
+        when: "one minute passes while the wall clock jumps 56 minutes ahead"
         nanos.set(Duration.ofMinutes(1).toNanos())
-        clock.instant = NOW + Duration.ofHours(2)
+        clock.instant = NOW + Duration.ofMinutes(56)
         def token = manager.getToken()
 
-        then: "the token still has most of its lifetime"
-        0 * endpoint._
-        token == first.token()
+        then: "the wall clock leaves less time, so the token is renewed"
+        1 * endpoint.refresh("rt-1", _) >> second
+        token == second.token()
+    }
+
+    def "does not hand out an expired token after the machine slept (#description)"(
+            boolean renews, String description) {
+        given: "a ticker that stops during sleep, as System.nanoTime() does on macOS and Linux"
+        def clock = new MutableClock(NOW)
+        def nanos = new AtomicLong()
+        def endpoint = Mock(TokenEndpoint)
+        def manager = create([endpoint: endpoint, clock: clock, ticker: { nanos.get() } as LongSupplier])
+        def second = issued("at-2", "rt-2", NOW + Duration.ofHours(3))
+
+        when: "the first call issues a token"
+        manager.getToken()
+
+        then:
+        1 * endpoint.issue(_, _) >> issued("at-1", "rt-1", NOW + Duration.ofHours(1))
+
+        when: "the machine sleeps for two hours: the wall clock moves on, the ticker barely does"
+        nanos.set(Duration.ofSeconds(5).toNanos())
+        clock.instant = NOW + Duration.ofHours(2)
+        def token = null
+        def failure = null
+        try {
+            token = manager.getToken()
+        } catch (LineWorksAuthException e) {
+            failure = e
+        }
+
+        then: "the expired token is renewed, or the failure is thrown instead of returning it"
+        1 * endpoint.refresh("rt-1", _) >> {
+            if (renews) return second
+            throw new LineWorksAuthException(503, null, null)
+        }
+        (renews ? 0 : 1) * endpoint.issue(_, _) >> { throw new LineWorksAuthException(503, null, null) }
+        renews ? token == second.token() : failure != null
+
+        where:
+        renews | description
+        true   | "renewal succeeds"
+        false  | "every renewal fails"
     }
 
     def "measures the retry interval by elapsed time when the wall clock moves back"() {
