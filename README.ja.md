@@ -4,7 +4,7 @@
 
 > LINE WORKS API 2.0 向けの非公式 Java SDK です。LINE WORKS 株式会社とは関係ありません。
 
-ステータス: **開発中** (0.1.0-SNAPSHOT)
+ステータス: **0.0.1** — 現在は `lineworks-auth` のみ公開しています。ほかのモジュールは開発中です。変更履歴は [CHANGELOG](CHANGELOG.md) (英語) をご覧ください。
 
 ## モジュール
 - `lineworks-auth` — サービスアカウント (JWT) 認証を担当します。トークンをキャッシュし、期限が切れる前に自動で更新します。ランタイム依存はありません。
@@ -22,6 +22,22 @@
   忘れると、最初に `LineWorksTokenManager.builder()` を呼んだときに
   `NoClassDefFoundError: java/net/http/HttpTimeoutException` が発生します。
   Spring Boot の fat jar などクラスパスで動かす場合は、何もしなくて大丈夫です。
+
+## インストール
+Maven Central から取得できます。
+
+```kotlin
+// build.gradle.kts
+implementation("io.github.jeongmu1:lineworks-auth:0.0.1")
+```
+
+```xml
+<dependency>
+    <groupId>io.github.jeongmu1</groupId>
+    <artifactId>lineworks-auth</artifactId>
+    <version>0.0.1</version>
+</dependency>
+```
 
 ## 使い方
 ```java
@@ -43,6 +59,22 @@ tokens.invalidate(token);
 
 - `LineWorksTokenManager` は一つだけ作って使い回してください。トークンをキャッシュして期限前に更新します。複数スレッドから同時に呼んでも安全です。
 - API 呼び出しが 401 で失敗したら、そのトークンで `invalidate(token)` を呼んでください。次の `getToken()` で新しいトークンを取得します。
+
+## ログ
+SDK は `System.Logger` でログを出力します (ロガー名 `io.github.jeongmu1.lineworks.auth.LineWorksTokenManager`)。ロギングライブラリには依存していないので、
+出力先は利用側で選んでください。
+
+- ブリッジがない場合は `java.util.logging` に出力されます。クラスパスに `log4j-core` だけがあっても同じで、
+  Log4j の設定は適用されません。
+- Log4j 2 に出力するには `org.apache.logging.log4j:log4j-jpl` を追加してください。
+- SLF4J 2.x (Logback など) に出力するには `org.slf4j:slf4j-jdk-platform-logging` を追加してください。
+
+```kotlin
+runtimeOnly("org.apache.logging.log4j:log4j-jpl:<log4j version>")      // Log4j 2
+runtimeOnly("org.slf4j:slf4j-jdk-platform-logging:<slf4j version>") // SLF4J 2.x (Logback etc.)
+```
+
+Log4j は設定ファイルがないとデフォルトのレベルが `ERROR` になるため、SDK の警告が表示されません。
 
 ## ライセンス
 Apache License 2.0
